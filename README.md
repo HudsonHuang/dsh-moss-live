@@ -192,8 +192,11 @@ does not empty the list.
   subagent or check billing.
 - **One call at a time** — the demo relay is single-session by design.
 - **Reconnect is a new MOSS session.** If the socket drops mid-call, the page
-  retries twice and the relay's keepalive notices a dead path; DSH tasks keep
-  running, but the front model's own context for that call is gone.
+  calls `/speech/call/open` again (which restarts a relay that was reloaded or
+  crashed) and retries the socket up to three times; the relay's keepalive
+  notices a dead upstream, and a reconnecting page takes over a socket whose
+  peer no longer answers pings. DSH tasks keep running, but the front model's
+  own context for that call is gone.
 - **Microphone permission lives in the parent page.** The desktop shell's
   `dsh-app://` origin is not a secure context, so the harness page captures audio and
   hands the stream to the call page. In a plain browser the call page can capture on
