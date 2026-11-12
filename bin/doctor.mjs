@@ -16,6 +16,7 @@ import { createServer } from 'node:net'
 import { readFile, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { runWiringCheck } from '../lib/wiring-check.mjs'
 
 const HERE = dirname(dirname(fileURLToPath(import.meta.url)))
 const DEFAULT_LISTEN = '127.0.0.1:17861'
@@ -43,6 +44,7 @@ function record(status, name, detail = '', fix = '') {
 function parseArgs(argv) {
   const options = {
     offline: false,
+    wiring: true,
     keyFile: '',
     listen: DEFAULT_LISTEN,
     url: DEFAULT_URL,
@@ -62,6 +64,7 @@ function parseArgs(argv) {
       return next
     }
     if (flag === '--offline') options.offline = true
+    else if (flag === '--no-wiring') options.wiring = false
     else if (flag === '--help' || flag === '-h') options.help = true
     else if (flag === '--key-file') options.keyFile = value()
     else if (flag === '--listen') options.listen = value()
@@ -84,6 +87,7 @@ function printHelp() {
 
 选项：
   --offline           跳过 MOSS 握手；结论会明确写“未验证 key/可达性”
+  --no-wiring         跳过离线通话链路自检（不连 MOSS，跑一遍 attach→工具→回话）
   --key-file <path>   从这个文件读 key（默认依次：MOSS_API_KEY、.moss-api-key）
   --listen <host:port> 检查的本地 relay 地址（默认 ${DEFAULT_LISTEN}）
   --url <wss://...>   MOSS 地址（默认 ${DEFAULT_URL}）
@@ -92,8 +96,8 @@ function printHelp() {
   -h, --help
 
 检查项：Node 版本、必需文件、ws/@mossai/mosslive 依赖、runtime 加载、
-relay 端口、MOSS key、一次真实 WS 握手 + attach_session。
-不覆盖：音频收发、麦克风权限、DSH 子代理委派、桌面壳 iframe 注入、计费。`)
+relay 端口、MOSS key、离线通话链路自检、一次真实 WS 握手 + attach_session。
+不覆盖：真实音频收发、麦克风权限、DSH 真实子代理、桌面壳 iframe 注入、计费。`)
 }
 
 function parseListen(value) {
@@ -278,6 +282,18 @@ async function main() {
     }
   }
 
+  if (!runtimeLoaded) {
+    record('skip', '通话链路自检', 'runtime 未就绪，未执行')
+  } else if (!options.wiring) {
+    record('skip', '通话链路自检', '未执行（--no-wiring）')
+  } else {
+    // The relay is started against a local stand-in for MOSS, so this walks the
+    // whole non-audio bridge (attach → policy → tool → executor → spoken text)
+    // without a key, a network call or any quota.
+    const wiring = await runWiringCheck({ timeoutMs: Math.min(options.timeout, 8000) })
+    for (const step of wiring.steps) record(step.ok ? 'ok' : 'fail', `链路：${step.name}`, step.detail)
+  }
+
   const listen = parseListen(options.listen)
   if (!listen) {
     record('fail', 'relay 端口', `listen 不合法：${options.listen}`, '写成 127.0.0.1:17861')
@@ -335,7 +351,7 @@ async function main() {
   if (failed) console.log(`结果：${failed} 项失败，${passed} 项通过。按上面的“修”处理后重跑 npm run doctor。`)
   else console.log(`结果：已执行的 ${passed} 项检查通过。`)
   if (skipped.length) console.log(`未执行：${skipped.map(check => check.name).join('、')}。`)
-  const uncovered = ['真实音频收发', '麦克风权限', 'DSH 子代理委派', '桌面壳 iframe 麦克风注入', 'MOSS 计费/额度']
+  const uncovered = ['真实音频收发', '麦克风权限', 'DSH 真实子代理执行', '桌面壳 iframe 麦克风注入', 'MOSS 计费/额度']
   if (skipped.some(check => check.name === 'MOSS 握手')) uncovered.unshift('MOSS key 是否有效、MOSS 是否可达')
   console.log(`未覆盖：${uncovered.join('、')}。`)
   if (options.offline) console.log('注意：--offline 跳过了握手，本次不验证 key 是否有效、MOSS 是否可达。')
