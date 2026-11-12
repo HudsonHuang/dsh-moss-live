@@ -75,7 +75,10 @@ export class PublicSession {
   }
   call(d) {
     if (this.calls.has(d.call_id)) return;
-    if (d.name !== 'get_local_time') throw Error('unsupported demo tool');
+    // Wrapper change: the DSH relay owns dsh_task/dsh_tasks and answers them
+    // before they reach this class, so anything else here is either the demo's
+    // own tool or a future one. Throwing on it broke the whole message handler.
+    if (d.name !== 'get_local_time') return;
     JSON.parse(d.arguments || '{}');
     this.calls.set(d.call_id, 'submitted');
     this.send({

@@ -1,11 +1,12 @@
 {
   "name": "dsh-moss-live",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "MOSS-Live full-duplex voice for DeepSeek Harness: a phone button opens an in-app call panel; tasks are delegated to DSH and run in subagents. For offline files needing precise timestamps, prefer the agent-ear skill (https://github.com/HudsonHuang/agent-ear).",
   "type": "module",
   "scripts": {
     "doctor": "node bin/doctor.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "selftest": "node bin/selftest.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -15,16 +16,18 @@
   },
   "files": [
     "CHANGELOG.md",
-    "index.js",
     "bin/doctor.mjs",
+    "bin/selftest.mjs",
     "client.js",
     "cordis.patch.yml",
-    "locale/*.json",
     "icon.svg",
-    "vendor/runtime/*.mjs",
+    "index.js",
+    "lib",
+    "locale/*.json",
+    "vendor/LICENSE",
     "vendor/runtime/*.json",
-    "vendor/web/**",
-    "vendor/LICENSE"
+    "vendor/runtime/*.mjs",
+    "vendor/web/**"
   ],
   "dependencies": {
     "@mossai/mosslive": "0.1.0",

@@ -117,11 +117,24 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    const upstream=new WebSocket(address,{headers:{Authorization:`Bearer ${apiKey}`},followRedirects:false,handshakeTimeout:15000,maxPayload:16*1024*1024});
    const callLog=[];
    const recordHistory=(kind,text)=>{const entry={t:new Date().toISOString(),kind,text:String(text??'').slice(0,2000)};callLog.push(entry);appendHistory(kind,text);};
-   let bridge,done,attached=false,ended=false;
+   let bridge,done,attached=false,ended=false,keepAlive=null;
    const complete=new Promise(r=>done=r);
    const record={complete,stop,get stopping(){return ended;}};active=record;
    const attachTimer=setTimeout(()=>sendFailure({code:'MOSS_ATTACH_TIMEOUT',message:`连上了 MOSS，但 15 秒内没有返回 session_attached：检查插件配置 mossUrl/model（${address.origin+address.pathname}），或 MOSS 服务状态；运行 npm run doctor 复检。`}),15000);
    let failureSent=false;
+   /**
+    * Wrapper change: a problem that only affects one frame is reported to the
+    * page and then ignored. Before this, every dispatch error, unknown event or
+    * rejected page message called `stop()` and dropped a live call — a single
+    * stray frame was enough to end a conversation.
+    */
+   function notify(failure){
+    if(ended)return;
+    try{
+     if(browser.readyState===WebSocket.OPEN)browser.send(JSON.stringify({type:'relay.notice',code:failure.code||'RELAY_NOTICE',message:failure.message||'本地中继忽略了这条消息。',recoverable:true}));
+    }catch{}
+    dbg('relay-notice',{code:failure.code,message:String(failure.message||'').slice(0,300)});
+   }
    function sendFailure(failure){
     if(failureSent||ended)return;failureSent=true;
     try{
@@ -131,7 +144,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     setTimeout(stop,80);
    }
    function stop(){
-    if(ended)return;ended=true;clearTimeout(attachTimer);
+    if(ended)return;ended=true;clearTimeout(attachTimer);if(keepAlive)clearInterval(keepAlive);
     browser.terminate();upstream.terminate();
     Promise.resolve(bridge?.close()).catch(e=>{cleanupError=e;}).finally(()=>{
      if(active===record)active=null;done();
@@ -192,7 +205,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    const inflight=new Map();
    const confirmed=new Set();
    let flushTimer=null;
-   const LONG_TASK_MS=100000;
+   const LONG_TASK_MS=Number(process.env.DSH_MOSS_LONG_TASK_MS)||100000;
    const COMMENTARY='\u5df2\u7ecf\u5b89\u6392\u4e0b\u53bb\u4e86\uff0c\u5230\u70b9\u6211\u628a\u7ed3\u679c\u544a\u8bc9\u4f60\u3002';
    function sendCommentary(text){
     if(upstream.readyState!==WebSocket.OPEN)return;
@@ -235,7 +248,10 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     const work=Promise.resolve()
      .then(()=>run({delegationId:id,objective,purpose:'task',context:[],timeoutMs:settingsTimeout()},{signal:controller.signal,reportProgress:()=>false}))
      .catch(error=>'任务执行失败：'+((error&&error.message)||error));
-    const deadline=new Promise(resolve=>setTimeout(()=>resolve(SLOW),LONG_TASK_MS));
+    // Wrapper change: clear the race timer once the task settles. Leaving it
+    // behind kept one 100-second handle per task alive for the whole call.
+    let deadlineTimer=null;
+    const deadline=new Promise(resolve=>{deadlineTimer=setTimeout(()=>resolve(SLOW),LONG_TASK_MS);});
     entry.promise=Promise.race([work,deadline]).then(async raced=>{
      const ids=[...entry.callIds];
      inflight.delete(key);
@@ -254,9 +270,16 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
      recentResults.set(key,{output:text,at:Date.now()});
      entry.status='done';entry.output=text;entry.endedAt=Date.now();
      if(!controller.signal.aborted)for(const callId of ids)deliverToolResult(callId,text);
-    });
+    }).finally(()=>clearTimeout(deadlineTimer));
    }
-   upstream.on('open',()=>upstream.send(JSON.stringify({action:'attach_session',memory_scope:'session',delegation:{type:delegation}})));
+   upstream.on('open',()=>{
+    upstream.send(JSON.stringify({action:'attach_session',memory_scope:'session',delegation:{type:delegation}}));
+    // Wrapper change: a half-open socket is indistinguishable from a quiet call.
+    // Ping it so a dead path is noticed (close/error) instead of looking live
+    // until the user speaks and nothing happens.
+    keepAlive=setInterval(()=>{try{if(upstream.readyState===WebSocket.OPEN)upstream.ping();}catch{}},25000);
+    keepAlive.unref?.();
+   });
    upstream.on('message',(bytes,binary)=>{
     try{
      if(binary){if(browser.readyState===WebSocket.OPEN)browser.send(bytes,{binary:true});return;}
@@ -279,8 +302,17 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       flushResponseCreate();
      }
      if(raw.action==='response.function_call.cancel_requested'&&raw.data){
-      for(const entry of inflight.values())entry.controller.abort();
-      taskStatus(raw.data.call_id,'cancelled');
+      // Wrapper change: cancel is scoped to one call. Aborting every in-flight
+      // task here used to kill unrelated work when MOSS cancelled a single one.
+      const cancelledId=raw.data.call_id;
+      let matched=false;
+      for(const [key,entry] of [...inflight]){
+       if(!entry.callIds.has(cancelledId))continue;
+       matched=true;entry.controller.abort();
+       if(entry.callIds.size<=1){inflight.delete(key);}else{entry.callIds.delete(cancelledId);}
+      }
+      dbg('cancel-requested',{callId:cancelledId,matched});
+      taskStatus(cancelledId,'cancelled');
       return;
      }
      if(bridge){
@@ -314,7 +346,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
      }
      if(event.action.startsWith('session.delegation.')||event.action.endsWith('.appended'))return;
      if(browser.readyState===WebSocket.OPEN)browser.send(JSON.stringify(event).split(apiKey).join('[redacted]'));
-    }catch(error){dbg('dispatch-error',{message:String(error&&error.message||error)});sendFailure({code:'RELAY_PROTOCOL',message:'本地中继处理 MOSS 消息失败：'+(error&&error.message||error)+'。详情见插件目录 vendor/.relay-debug.jsonl。'});}
+    }catch(error){dbg('dispatch-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了 MOSS 的一条消息（通话继续）：'+(error&&error.message||error)+'。详情见插件目录 vendor/.relay-debug.jsonl。'});}
    });
    browser.on('message',(bytes,binary)=>{
     try{
@@ -323,12 +355,17 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       const event=validateRequest(JSON.parse(bytes.toString()));
       if(!browserActions.has(event.action))throw Error('EVENT_NOT_ALLOWED');
       if(event.action==='session.update'&&event.session&&Array.isArray(event.session.tools)&&typeof run==='function'){
-       event.session.tools=[HOST_TOOL,HOST_STATUS_TOOL,...event.session.tools.filter(tool=>tool&&!['dsh_task','dsh_tasks'].includes(tool.name))];
+       // Wrapper change: the relay owns the function tools. A page-supplied
+       // tool the relay does not implement would be called by MOSS and never
+       // answered, leaving the call waiting until timeout, so it is dropped.
+       const dropped=event.session.tools.filter(tool=>tool&&!['dsh_task','dsh_tasks'].includes(tool.name)).map(tool=>tool.name);
+       if(dropped.length)dbg('tools-dropped',{names:dropped.slice(0,8)});
+       event.session.tools=[HOST_TOOL,HOST_STATUS_TOOL];
       }
       upstream.send(JSON.stringify(event));
      }
      else upstream.send(bytes,{binary:true});
-    }catch(error){dbg('browser-input-error',{message:String(error&&error.message||error)});sendFailure({code:'RELAY_PROTOCOL',message:'本地中继处理页面消息失败：'+(error&&error.message||error)+'。详情见插件目录 vendor/.relay-debug.jsonl。'});}
+    }catch(error){dbg('browser-input-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了页面的一条消息（通话继续）：'+(error&&error.message||error)+'。详情见插件目录 vendor/.relay-debug.jsonl。'});}
    });
    upstream.on('unexpected-response',(request,response)=>{
     dbg('upstream-http',{statusCode:response.statusCode,where:address.origin+address.pathname});

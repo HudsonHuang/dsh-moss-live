@@ -121,15 +121,26 @@ npm run doctor
 ```
 
 It checks the Node version, required files, `ws`/`@mossai/mosslive` resolution,
-the vendored relay's module load, the relay port (default `127.0.0.1:17861`), the
-key, and — unless `--offline` — one real MOSS WebSocket handshake plus
+the vendored relay's module load, the relay port (default `127.0.0.1:17861`) and
+the key. It then **walks the bridge once**: the real relay is started against a
+local stand-in for MOSS (`lib/mock-moss.mjs`), and the run asserts attach, the
+session policy and tools, a `dsh_task` round trip through the executor, the
+spoken answer coming back, and that a malformed frame does not end the call.
+Finally, unless `--offline`, it opens one real MOSS WebSocket handshake plus
 `attach_session` (an empty session, no audio).
 
-It exits non-zero on failure and prints the fix. A pass covers only the checks
-printed as `[ok]`: it does **not** test audio, microphone permission, DSH
-delegation, the desktop shell's iframe microphone injection, or billing/quotas.
-Those are printed as not covered, and `--offline` explicitly says the key and
-reachability were not verified. There is no blanket "all checks passed" line.
+The bridge walk needs no key, network or quota, so it also runs on its own:
+
+```bash
+npm run selftest
+```
+
+`doctor` exits non-zero on failure and prints the fix. A pass covers only the
+checks printed as `[ok]`: it does **not** test real audio, microphone
+permission, the real subagent run, the desktop shell's iframe microphone
+injection, or billing/quotas. Those are printed as not covered, and `--offline`
+explicitly says the key and reachability were not verified. There is no blanket
+"all checks passed" line.
 
 If the key exists only in the plugin's `apiKey` config, the CLI cannot read it;
 pass `--key-file <path>` or set `MOSS_API_KEY` for the handshake check.
@@ -144,12 +155,23 @@ pass `--key-file <path>` or set `MOSS_API_KEY` for the handshake check.
 | `mossUrl` | `wss://api.mosi.cn/v1/realtime` | Upstream endpoint |
 | `model` | `moss-live-1.0` | Realtime model |
 | `sessionTimeoutMs` | `180000` | How long a task may take before the agent reports back |
+| `callsDir` | `~/.dsh/moss-live/calls` | Where call records are written (absolute, or relative to the plugin) |
 
 ## Calls are recorded
 
-Every call writes `calls/YYYYMMDD-HHMMSS.md` (transcript, dispatched tasks, results)
-and leaves a single line with that path in the conversation. An append-only
-`.calls/YYYY-MM-DD.jsonl` keeps the raw stream. Both stay local.
+Every call writes two files into `callsDir` (default `~/.dsh/moss-live/calls`):
+`YYYYMMDD-HHMMSS.md` for reading and `YYYYMMDD-HHMMSS.json` for the history view.
+An append-only `.raw/YYYY-MM-DD.jsonl` keeps the raw stream. Nothing leaves the
+machine.
+
+The conversation receives one line with the markdown path. The panel shows the
+same records: the small clock next to the phone button opens **通话记录**, and
+the clock in the panel header switches between a live call and the list. A
+record shows the two sides of the conversation plus the tasks that were
+dispatched and their results. Browsing history during a call keeps the call
+alive (the call page is hidden, not unloaded) and shows a "通话进行中" banner
+back to it. Markdown written by older versions is migrated once, so upgrading
+does not empty the list.
 
 ## Troubleshooting
 
@@ -161,12 +183,17 @@ and leaves a single line with that path in the conversation. An append-only
 | `EADDRINUSE` / port 17861 is busy | Change the plugin's `listen` to `127.0.0.1:17862`; or find the owner with `lsof -nP -iTCP:17861 -sTCP:LISTEN` (macOS/Linux) or `netstat -ano | findstr :17861` (Windows) and stop it. |
 | `PUBLIC_WSS_URL_REQUIRED` | `mossUrl` must be `wss://` (loopback `ws://` only for development), with no credentials, query or hash. |
 | `API_KEY_REQUIRED` | The key is empty or contains a newline; write exactly one line. |
+| 通话记录是空的 | Records are written when a call ends. Check `callsDir` in the plugin config; the panel's list and `POST /speech/calls` read the same directory. |
 
 ## Known limits
 
-- **Doctor is not a call test.** It checks everything up to `attach_session`; it does
-  not send audio or exercise the microphone, DSH delegation or billing.
+- **Doctor is not an audio test.** It walks the whole non-audio bridge and one real
+  handshake, but it does not send audio, exercise the microphone, run a real
+  subagent or check billing.
 - **One call at a time** — the demo relay is single-session by design.
+- **Reconnect is a new MOSS session.** If the socket drops mid-call, the page
+  retries twice and the relay's keepalive notices a dead path; DSH tasks keep
+  running, but the front model's own context for that call is gone.
 - **Microphone permission lives in the parent page.** The desktop shell's
   `dsh-app://` origin is not a secure context, so the harness page captures audio and
   hands the stream to the call page. In a plain browser the call page can capture on
@@ -180,11 +207,17 @@ and leaves a single line with that path in the conversation. An append-only
 ## Layout
 
 ```
-index.js              Host half: relay lifecycle, session policy, delegation → subagents
-client.js             Client half: the phone button and the in-app panel
+index.js              Host half: relay lifecycle, session policy, delegation → subagents,
+                      call records and the /speech/calls endpoint
+client.js             Client half: the phone button, the call panel and the history view
+lib/call-store.mjs    Call records: markdown + json, legacy migration, id validation
+lib/mock-moss.mjs     Stand-in for api.mosi.cn, used by the tests and the selftest
+lib/wiring-check.mjs  The offline bridge walk shared by doctor and selftest
+bin/doctor.mjs        Environment checks + bridge walk + optional real handshake
+bin/selftest.mjs      Just the bridge walk
 vendor/runtime/       MOSS browser demo relay (MIT), with the wrapper changes below
 vendor/web/           MOSS demo front end + a purpose-built compact call page
-test/                 Error-message tests + delegation / barge-in end-to-end scripts
+test/                 Relay behaviour, call store, error messages
 ```
 
 Wrapper changes inside `vendor/` (everything else is upstream):
@@ -192,12 +225,19 @@ Wrapper changes inside `vendor/` (everything else is upstream):
 1. `runtime/server.mjs` — session policy + tools injected after `session_attached`,
    `dsh_task`/`dsh_tasks` handling, delegation to `run()`, per-call log, pinned token,
    harness origin allowed; failed MOSS handshakes are classified (auth vs network)
-   and sent to the page as `relay.error` before the socket is closed.
+   and sent to the page as `relay.error` before the socket is closed. A frame-level
+   problem is reported as a recoverable `relay.notice` instead of ending the call;
+   cancel is scoped to the cancelled call; page-supplied tools the relay cannot run
+   are dropped; a keepalive ping notices a dead upstream; the long-task timer is
+   cleared when the task settles.
 2. `web/js/mic.js` — prefer a stream injected by the parent page.
 3. `web/js/client-demo.js` — keep the query string, report real errors, relay override.
+   `web/js/public-session.js` ignores function calls it does not own instead of
+   throwing on them.
 4. `web/product/embed.html`, `web/js/embed-app.js`, `web/product/embed.css` — the
    compact panel UI (new, not upstream); `embed-app.js` shows the relay's actionable
-   error and the microphone guidance instead of a generic disconnect message.
+   error and the microphone guidance instead of a generic disconnect message, shows
+   recoverable notices, and reconnects twice on its own when the socket drops.
 
 ## Credits
 

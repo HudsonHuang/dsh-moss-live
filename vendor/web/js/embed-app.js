@@ -33,6 +33,9 @@ let muted = false
 let live = false
 let ending = false
 let fatal = ''
+let reconnecting = false
+let attachedResolve = null
+let notices = 0
 
 const bubbles = { user: null, assistant: null }
 const lastBubbleAt = { user: 0, assistant: 0 }
@@ -103,10 +106,65 @@ function send(message) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message))
 }
 
+function socketUrl() {
+  return `${relay || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`}/connect?token=${encodeURIComponent(token)}`
+}
+
+function makeSession() {
+  session = new PublicSession(send)
+  session.speaker = new Speaker({ ctx, ledger: session.ledger, onMessages: messages => session.messages(messages) })
+  clearInterval(ticker)
+  ticker = setInterval(() => session.speaker.tick(ctx.currentTime), 10)
+}
+
+function openSocket() {
+  const socket = new WebSocket(socketUrl())
+  socket.binaryType = 'arraybuffer'
+  ws = socket
+  socket.onopen = () => setState('connecting', '已连接，等待会话')
+  socket.onmessage = async event => {
+    if (typeof event.data !== 'string') {
+      session.audio(event.data)
+      return
+    }
+    const message = JSON.parse(event.data)
+    if (message.type === 'demo.task') {
+      tasks.set(message.id, message)
+      renderTasks()
+      return
+    }
+    // The relay reports a bad frame it chose to ignore. That is information,
+    // not a reason to drop a live call.
+    if (message.type === 'relay.notice') {
+      notices += 1
+      hint.textContent = (message.message || '本地中继忽略了这条消息。') + (notices > 1 ? `（第 ${notices} 次）` : '')
+      return
+    }
+    if (message.type === 'relay.error') {
+      fail(message.message || '本地中继报告连接失败：运行 npm run doctor 检查依赖、端口和 key。')
+      return
+    }
+    session.text(message)
+    handle(message)
+  }
+  socket.onclose = () => {
+    if (attachedResolve) { const resolve = attachedResolve; attachedResolve = null; resolve(false) }
+    if (ending || fatal || reconnecting) return
+    if (live) void reconnect()
+    else fail('本地中继没有响应：先运行 npm run doctor 检查依赖、端口和 key，再重试。')
+  }
+  socket.onerror = () => {
+    if (ending || fatal || reconnecting) return
+    if (!live) fail('连不上本地中继：先运行 npm run doctor 检查依赖、端口和 key。')
+  }
+  return socket
+}
+
 async function start() {
   startBtn.disabled = true
   ending = false
   fatal = ''
+  notices = 0
   lastUserEl = null
   lastUserAt = 0
   stopBtn.hidden = true
@@ -115,44 +173,46 @@ async function start() {
   try {
     ctx = new AudioContext({ sampleRate: 48000 })
     await ctx.resume()
-    ws = new WebSocket(`${relay || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`}/connect?token=${encodeURIComponent(token)}`)
-    ws.binaryType = 'arraybuffer'
-    session = new PublicSession(send)
-    session.speaker = new Speaker({ ctx, ledger: session.ledger, onMessages: messages => session.messages(messages) })
-    ticker = setInterval(() => session.speaker.tick(ctx.currentTime), 10)
-
-    ws.onopen = () => setState('connecting', '已连接，等待会话')
-    ws.onmessage = async event => {
-      if (typeof event.data !== 'string') {
-        session.audio(event.data)
-        return
-      }
-      const message = JSON.parse(event.data)
-      if (message.type === 'demo.task') {
-        tasks.set(message.id, message)
-        renderTasks()
-        return
-      }
-      if (message.type === 'relay.error') {
-        fail(message.message || '本地中继报告连接失败：运行 npm run doctor 检查依赖、端口和 key。')
-        return
-      }
-      session.text(message)
-      handle(message)
-    }
-    ws.onclose = () => {
-      if (ending || fatal) return
-      if (live) stop('与 MOSS 的连接已断开：检查网络后重新开始通话；可运行 npm run doctor 复检。')
-      else fail('本地中继没有响应：先运行 npm run doctor 检查依赖、端口和 key，再重试。')
-    }
-    ws.onerror = () => {
-      if (ending || fatal) return
-      if (!live) fail('连不上本地中继：先运行 npm run doctor 检查依赖、端口和 key。')
-    }
+    makeSession()
+    openSocket()
   } catch (error) {
     fail('无法开始通话：' + (error.message || String(error)) + '。运行 npm run doctor 可复检。')
   }
 }
+
+/**
+ * A call that dies mid-conversation is usually a dropped socket, not a bad
+ * setup: retry the transport twice before asking the user to restart. The
+ * microphone and AudioContext stay alive, so the call resumes by itself.
+ */
+async function reconnect() {
+  if (reconnecting) return
+  reconnecting = true
+  const wasLive = live
+  setState('connecting', '连接断了，正在重连…')
+  hint.textContent = '和 MOSS 的连接断开了，正在自动重连。'
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)))
+    if (ending || fatal) break
+    const attached = new Promise(resolve => { attachedResolve = resolve })
+    openSocket()
+    const ok = await Promise.race([
+      attached,
+      new Promise(resolve => setTimeout(() => resolve(false), 6000)),
+    ])
+    if (ok) {
+      reconnecting = false
+      live = wasLive
+      setState(live ? 'live' : 'connecting', live ? '在听' : '已重连')
+      hint.textContent = '已重新接通（断开期间 MOSS 那边的上下文可能丢失，后台任务不受影响）。'
+      return
+    }
+    try { ws?.close() } catch {}
+  }
+  reconnecting = false
+  stop('连接断了，自动重连 3 次都没成功：检查网络后点「开始」。')
+}
+
 
 async function openMic() {
   if (mic) return
@@ -182,13 +242,10 @@ function handle(message) {
   const d = message.data || {}
   switch (message.action) {
     case 'session_attached':
+      // The relay installs the session policy and the dsh_task/dsh_tasks tools
+      // itself right after attach; the page only selects the binary protocol.
       send({ action: 'media.mode', binary_protocol: 'tagged-v1' })
-      send({ action: 'session.update', session: { tools: [{
-        type: 'function',
-        name: 'get_local_time',
-        description: 'Get the time on the customer device',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
-      }] } })
+      if (attachedResolve) { const resolve = attachedResolve; attachedResolve = null; resolve(true) }
       break
     case 'session.updated':
       if (d.error) {

@@ -14,9 +14,10 @@
  */
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, extname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createCallStore } from './lib/call-store.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -83,6 +84,25 @@ const DEFAULTS = {
   keyFile: '.moss-api-key',
   user: 'dsh-voice-user',
   sessionTimeoutMs: 180000,
+  callsDir: '',
+}
+
+/**
+ * Where call records live.
+ *
+ * A published plugin must not write into its own package directory (that is a
+ * `node_modules` path), so the default is the harness home. Older versions
+ * wrote markdown next to the plugin; those are migrated once into the new
+ * directory so the history does not start empty after an upgrade.
+ */
+function resolveCallsDir(settings) {
+  if (settings.callsDir) {
+    return isAbsolute(settings.callsDir) ? settings.callsDir : join(HERE, settings.callsDir)
+  }
+  // The plugin process does not inherit the shell's DSH_HOME, so fall back to
+  // the same default the harness itself uses.
+  const home = String(process.env.DSH_HOME || '').trim() || join(homedir(), '.dsh')
+  return join(home, 'moss-live', 'calls')
 }
 
 /** Session policy pushed to MOSS right after attach: the real executor is DSH. */
@@ -185,6 +205,9 @@ function debugLog(ctx, entry) {
 export function apply(ctx, config = {}) {
   const settings = { ...DEFAULTS, ...config }
   const apiKey = settings.apiKey || process.env.MOSS_API_KEY || readKeyFile(settings.keyFile)
+  const callsDir = resolveCallsDir(settings)
+  const callStore = createCallStore({ dir: callsDir, legacyDir: join(HERE, 'calls') })
+  try { callStore.migrateLegacy() } catch { /* history stays empty, nothing else breaks */ }
   const state = { server: null, starting: null, boundSessionId: null, sandboxSessionId: null, subagentDisabled: false }
   const missingDependency = missingRuntimeDependency()
   if (missingDependency) {
@@ -319,36 +342,15 @@ export function apply(ctx, config = {}) {
   async function writeCallRecord(entries) {
     try {
       const sessionId = state.boundSessionId
-      const dir = join(HERE, 'calls')
-      mkdirSync(dir, { recursive: true })
-      const now = new Date()
-      const pad = value => String(value).padStart(2, '0')
-      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
-      const file = join(dir, `${stamp}.md`)
-      const lines = [
-        '# 语音通话记录',
-        '',
-        `- 时间：${now.toLocaleString('zh-CN')}`,
-        `- DSH 会话：${sessionId || '未绑定'}`,
-        '',
-      ]
-      for (const entry of entries) {
-        const text = String(entry.text || '').trim()
-        if (!text) continue
-        if (entry.kind === 'user') lines.push(`**我**：${text}`, '')
-        else if (entry.kind === 'assistant') lines.push(`**助手**：${text}`, '')
-        else if (entry.kind === 'task') lines.push(`> 转给后台的任务：${text}`, '')
-        else if (entry.kind === 'result') lines.push(`> 后台结果：${text}`, '')
-      }
-      writeFileSync(file, lines.join('\n'), { mode: 0o600 })
-
+      const saved = callStore.save({ entries, sessionId })
+      if (!saved) return
       const session = sessionId ? ctx.sessions.get(sessionId) : undefined
       if (session) {
         session.append(
           'user/message',
           {
             role: 'user',
-            content: [{ type: 'text', text: `📞 通话记录已保存：${file}` }],
+            content: [{ type: 'text', text: `📞 通话记录已保存：${saved.file}` }],
             source: { kind: 'user' },
           },
           { surfaceOp: 'append' },
@@ -371,7 +373,7 @@ export function apply(ctx, config = {}) {
       delegation: 'client',
       run,
       token: relayToken(),
-      historyDir: join(HERE, '.calls'),
+      historyDir: join(callsDir, '.raw'),
       onCallEnd: writeCallRecord,
       frameAncestors: (() => {
         const origin = (() => { try { return ctx.webServer.getOrigin() } catch { return '' } })()
@@ -467,6 +469,34 @@ export function apply(ctx, config = {}) {
       } catch (error) {
         json(res, 500, { error: { code: 'RELAY_START_FAILED', message: describeStartError(error, settings) } })
       }
+    },
+  }))
+
+  // Call history: `?id=` returns one transcript, no `id` returns the list.
+  // A single exact route avoids competing with the bundle's other prefix
+  // routes. Read-only, and only ids this store wrote are addressable.
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/speech/calls',
+    handler: async (req, res) => {
+      if (!['GET', 'POST'].includes(req.method)) {
+        json(res, 405, { error: { message: '只支持 GET/POST' } })
+        return
+      }
+      const url = new URL(req.url, 'http://127.0.0.1')
+      const id = url.searchParams.get('id')
+      if (id) {
+        const record = callStore.read(id)
+        if (!record) {
+          json(res, 404, { error: { message: '找不到这次通话记录（可能已被删除）' } })
+          return
+        }
+        json(res, 200, { ...record.summary, entries: record.entries })
+        return
+      }
+      const requested = Number(url.searchParams.get('limit'))
+      const limit = Number.isFinite(requested) && requested > 0 ? Math.min(200, requested) : 50
+      json(res, 200, { calls: callStore.list({ limit }), dir: callStore.dir })
     },
   }))
 
