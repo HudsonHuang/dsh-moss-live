@@ -85,6 +85,7 @@ const DEFAULTS = {
   user: 'dsh-voice-user',
   sessionTimeoutMs: 180000,
   callsDir: '',
+  subagentProviders: ['spawn', 'fork'],
 }
 
 /**
@@ -131,6 +132,23 @@ function json(res, status, body) {
   const payload = JSON.stringify(body)
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
   res.end(payload)
+}
+
+/**
+ * Name of the first provider that is actually registered, or ''.
+ *
+ * This DSH no longer exposes `subagents.list()`; `getProvider(name)` is the only
+ * way in, so the plugin probes the configured names and the two local backends
+ * DSH ships. Extracted so the ordering is testable without a live context.
+ */
+export function pickSubagentProvider(getProvider, candidates) {
+  for (const name of candidates) {
+    if (!name) continue
+    try {
+      if (getProvider(name)) return name
+    } catch { /* a provider lookup must never fail a task */ }
+  }
+  return ''
 }
 
 /** Turn a delegation task into the prompt the DSH agent receives. */
@@ -216,16 +234,17 @@ export function apply(ctx, config = {}) {
     ctx.logger?.warn?.(`speech agent: 缺少运行时依赖 ${missingDependency}。在插件目录 ${HERE} 执行 npm ci；运行 npm run doctor 可检查。`)
   }
 
-  /** Preferred child provider: one that can start a local subagent run. */
+  const providerCandidates = () => [...new Set([
+    ...(Array.isArray(settings.subagentProviders) ? settings.subagentProviders : []),
+    ...DEFAULTS.subagentProviders,
+  ].filter(Boolean))]
+
+  /** Preferred child provider, or '' when this profile has none registered. */
   function subagentProvider() {
-    if (!ctx.subagents) return null
-    const names = ctx.subagents.list()
-    if (!names.length) return null
-    for (const candidate of names) {
-      const provider = ctx.subagents.getProvider(candidate)
-      if (provider && typeof provider.start === 'function') return candidate
-    }
-    return names[0]
+    if (!ctx.subagents) return ''
+    if (typeof ctx.subagents.getProvider !== 'function') return ''
+    if (typeof ctx.subagents.startActivation !== 'function') return ''
+    return pickSubagentProvider(name => ctx.subagents.getProvider(name), providerCandidates())
   }
 
   function textOf(result) {
@@ -251,17 +270,17 @@ export function apply(ctx, config = {}) {
     if (!parent) return null
 
     const session = ctx.sessions.get(sessionId)
+    // Flat activation spec: `prompt`/`parent` are top-level fields in this DSH.
+    // `agentPreset` is omitted on purpose — the child then joins the parent's
+    // current generation, which is what a voice task wants.
     const activation = await ctx.subagents.startActivation({
       provider,
       label: 'voice-task',
       delivery: 'caller',
       signal,
-      request: {
-        prompt: [{ type: 'text', text: buildPrompt(task) }],
-        parent,
-        cwd: (session && session.header && session.header.cwd) || undefined,
-        agentPreset: (session && session.header && session.header.agentPreset) || undefined,
-      },
+      prompt: [{ type: 'text', text: buildPrompt(task) }],
+      parent,
+      cwd: (session && session.header && session.header.cwd) || undefined,
     })
 
     const onAbort = () => {
@@ -289,11 +308,11 @@ export function apply(ctx, config = {}) {
       try {
         const viaSubagent = await runInSubagent(task, { signal })
         if (viaSubagent !== null) {
-          debugLog(ctx, { mode: 'subagent', provider: subagentProvider(), providers: ctx.subagents ? ctx.subagents.list() : [] })
+          debugLog(ctx, { mode: 'subagent', provider: subagentProvider() })
           return viaSubagent
         }
         state.subagentDisabled = true
-        debugLog(ctx, { mode: 'fallback', reason: 'no-provider-or-parent', providers: ctx.subagents ? ctx.subagents.list() : [] })
+        debugLog(ctx, { mode: 'fallback', reason: 'no-provider-or-parent', candidates: providerCandidates() })
       } catch (error) {
         if (signal.aborted) throw error
         debugLog(ctx, { mode: 'fallback', reason: 'subagent-error', error: String(error && error.message ? error.message : error) })

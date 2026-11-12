@@ -6,6 +6,7 @@
  * a VAD dot, the two-sided transcript, task chips and two buttons.
  */
 import { PublicSession } from './public-session.js'
+import { createTranscriptState } from './transcript-state.js'
 import { Speaker } from './speaker.js'
 import { Microphone } from './mic.js'
 
@@ -44,9 +45,10 @@ let notices = 0
 // resolve the current attempt (that made reconnects fail for the wrong reason).
 let transportGen = 0
 
-const bubbles = { user: null, assistant: null }
-const lastBubbleAt = { user: 0, assistant: 0 }
+const transcript = createTranscriptState()
+const bubblesByKey = new Map()
 const tasks = new Map()
+const MAX_BUBBLES = 200
 
 function setState(next, text) {
   dot.className = 'dot' + (next ? ' ' + next : '')
@@ -58,34 +60,30 @@ function scaleDot(level) {
   dot.style.boxShadow = `0 0 0 ${Math.round(Math.min(1, level) * 8)}px rgba(47,109,246,.16)`
 }
 
-let lastUserEl = null
-let lastUserAt = 0
-
-function bubble(role, text, partial) {
-  // Consecutive ASR segments of one breath read better as a single message.
-  if (role === 'user' && !partial && lastUserEl && Date.now() - lastUserAt < 5000) {
-    lastUserEl.textContent = `${lastUserEl.textContent}\n${text}`.trim()
-    lastUserAt = Date.now()
-    emptyEl.hidden = true
-    logEl.scrollTop = logEl.scrollHeight
-    return
-  }
-  let el = bubbles[role]
+function renderTranscript({ key, role, text, partial }) {
+  let el = bubblesByKey.get(key)
   if (!el) {
     el = document.createElement('div')
     el.className = `msg ${role}`
     logEl.appendChild(el)
-    bubbles[role] = el
+    bubblesByKey.set(key, el)
+    while (bubblesByKey.size > MAX_BUBBLES) {
+      const oldest = bubblesByKey.keys().next().value
+      bubblesByKey.get(oldest)?.remove()
+      bubblesByKey.delete(oldest)
+    }
   }
   el.textContent = text || '…'
   el.classList.toggle('partial', Boolean(partial))
-  if (!partial) bubbles[role] = null
-  if (role === 'user' && !partial) {
-    lastUserEl = el
-    lastUserAt = Date.now()
-  }
   emptyEl.hidden = true
   logEl.scrollTop = logEl.scrollHeight
+}
+
+function clearTranscript() {
+  transcript.reset()
+  bubblesByKey.clear()
+  logEl.replaceChildren()
+  emptyEl.hidden = false
 }
 
 function renderTasks() {
@@ -176,8 +174,7 @@ async function start() {
   ending = false
   fatal = ''
   notices = 0
-  lastUserEl = null
-  lastUserAt = 0
+  clearTranscript()
   stopBtn.hidden = true
   hint.textContent = ''
   setState('connecting', '正在接通…')
@@ -262,6 +259,9 @@ async function openMic() {
 
 function handle(message) {
   const d = message.data || {}
+  // `done` wins over any partial, including a partial that arrives later.
+  const frame = transcript.accept(message.action, d)
+  if (frame) renderTranscript(frame)
   switch (message.action) {
     case 'session_attached':
       // The relay installs the session policy and the dsh_task/dsh_tasks tools
@@ -289,18 +289,6 @@ function handle(message) {
       break
     case 'input.speech.stopped':
       setState('connecting', '在想…')
-      break
-    case 'input.transcript.updated':
-      bubble('user', d.text, true)
-      break
-    case 'input.transcript.done':
-      bubble('user', d.text, false)
-      break
-    case 'output.transcript.updated':
-      bubble('assistant', d.text, true)
-      break
-    case 'output.transcript.done':
-      bubble('assistant', d.text, false)
       break
     case 'response.audio.started':
       setState('speaking', '我在说')

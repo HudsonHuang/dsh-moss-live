@@ -34,8 +34,17 @@
   而页面只会重连 socket（现在先调 `/speech/call/open` 把中继拉起来、顺带重新绑定会话，
   embed 页的 URL 里因此带上了 `session`）。接管路径上还有一个 null 解引用，
   会让握手挂死不返回——这也是「连了但一直没反应」的来源。
+- **语音任务重新走子代理。** 这个 DSH 版本移除了 `subagents.list()`，插件因此每次都
+  落回主会话顺序执行（日志里是 `fallback / ctx.subagents.list is not a function`）。
+  现在按名字用 `getProvider()` 探测，默认 `spawn`、`fork`，可用 `subagentProviders`
+  配置覆盖；同时修正了 `startActivation` 的参数形状——这个版本要扁平的
+  `prompt`/`parent`，旧代码用 `request` 包了一层会直接抛错。
+- **转写不再停在半句。** 最终 `output.transcript.done` 之后如果又来一条旧的
+  `output.transcript.updated`，旧逻辑会用更短的 partial 覆盖全文。新增
+  `vendor/web/js/transcript-state.js`：按 run/turn 分槽，`done` 为准，迟到或重复的
+  partial 一律忽略（`test/transcript.test.mjs` 覆盖乱序、重复、跨轮）。
 - **测试。** `test/relay.test.mjs`（10 项中继行为）、`test/call-store.test.mjs`
-  （7 项存储行为），加原有错误文案测试，`npm test` 共 22 项。
+  （7 项存储行为）、`test/transcript.test.mjs`（8 项）、`test/provider.test.mjs`（5 项），加原有错误文案测试，`npm test` 共 35 项。
 
 ## 0.1.3 — 2026-11-11
 

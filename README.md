@@ -156,6 +156,7 @@ pass `--key-file <path>` or set `MOSS_API_KEY` for the handshake check.
 | `model` | `moss-live-1.0` | Realtime model |
 | `sessionTimeoutMs` | `180000` | How long a task may take before the agent reports back |
 | `callsDir` | `~/.dsh/moss-live/calls` | Where call records are written (absolute, or relative to the plugin) |
+| `subagentProviders` | `['spawn', 'fork']` | Provider names probed in order for voice tasks; the first registered one is used |
 
 ## Calls are recorded
 
