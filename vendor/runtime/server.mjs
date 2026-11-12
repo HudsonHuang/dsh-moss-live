@@ -37,6 +37,27 @@ export function describeUpstreamFailure({statusCode=0,errorCode='',closeCode=0,r
  if(code)return {code:'MOSS_CONNECT_FAILED',message:`与 MOSS 的连接失败（${code}${text?'：'+text:''}）：检查网络/代理和 mossUrl。${next}`};
  return {code:'MOSS_CONNECT_FAILED',message:`与 MOSS 的连接失败${text?'（'+text+'）':''}：检查网络/代理和 mossUrl。${next}`};
 }
+/**
+ * Is the page on the other end of this socket still there?
+ *
+ * A TCP connection can stay open long after the client is gone, so ping it and
+ * wait briefly for the pong. A local page answers in well under 100ms.
+ */
+function browserAlive(socket){
+ if(!socket||socket.readyState!==WebSocket.OPEN)return Promise.resolve(false);
+ return new Promise(resolve=>{
+  let settled=false,timer=null;
+  // `ws` calls the ping() callback when the frame is flushed, not when a pong
+  // arrives, so the answer has to be read from the pong event itself.
+  const finish=value=>{
+   if(settled)return;settled=true;clearTimeout(timer);socket.off('pong',onPong);resolve(value);
+  };
+  const onPong=()=>finish(true);
+  socket.once('pong',onPong);
+  timer=setTimeout(()=>finish(false),600);
+  try{socket.ping();}catch{socket.off('pong',onPong);finish(false);}
+ });
+}
 function shortTitle(text){
  let t=String(text||'').replace(/\s+/g,' ').trim();
  t=t.replace(/^用户原话[:：]?\s*/,'').replace(/^用户(说|问)[:：]?\s*/,'');
@@ -91,7 +112,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
   }catch{reject(500);}
  });
  let authority;
- server.on('upgrade',async(req,socket,head)=>{
+ server.on('upgrade',async(req,socket,head)=>{try{
   const reject=code=>{socket.end(`HTTP/1.1 ${code} Rejected\r\nConnection: close\r\n\r\n`);};
   const path=new URL(req.url,`http://${authority}`),given=Buffer.from(path.searchParams.get('token')??'');
   // Wrapper change: the call page may be served from the harness origin and
@@ -105,10 +126,25 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
   const ok=req.headers.host===authority&&originOk&&path.pathname==='/connect'&&given.length===token.length&&timingSafeEqual(given,Buffer.from(token));
   dbg('ws-upgrade',{ok,path:path.pathname,origin:String(req.headers.origin||''),host:String(req.headers.host||'')});
   if(!ok)return reject(403);
+  // Wrapper change: a page that vanished (sleep, Wi-Fi drop) leaves a socket
+  // the server still believes is open, so a reconnecting page would be told
+  // 409 forever. Probe the old socket first: a live second tab answers the
+  // ping in milliseconds and keeps the single-session rule, a dead one is
+  // taken over.
+  if(active){
+   const previous=active;
+   const alive=await browserAlive(previous.browserSocket);
+   dbg('takeover-check',{alive});
+   if(!alive){
+    previous.stop();
+    await Promise.race([previous.complete,new Promise(resolve=>setTimeout(resolve,1500))]);
+   }
+  }
   // A new session may arrive while cancellation from the old one is settling.
-  if(active?.stopping){
+  const settling=active&&active.stopping?active:null;
+  if(settling){
    let timeout;
-   await Promise.race([active.complete,new Promise(resolve=>{timeout=setTimeout(resolve,10000);})]);
+   await Promise.race([settling.complete,new Promise(resolve=>{timeout=setTimeout(resolve,10000);})]);
    clearTimeout(timeout);
   }
   if(socket.destroyed)return;
@@ -119,7 +155,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    const recordHistory=(kind,text)=>{const entry={t:new Date().toISOString(),kind,text:String(text??'').slice(0,2000)};callLog.push(entry);appendHistory(kind,text);};
    let bridge,done,attached=false,ended=false,keepAlive=null;
    const complete=new Promise(r=>done=r);
-   const record={complete,stop,get stopping(){return ended;}};active=record;
+   const record={complete,stop,browserSocket:browser,get stopping(){return ended;}};active=record;
    const attachTimer=setTimeout(()=>sendFailure({code:'MOSS_ATTACH_TIMEOUT',message:`连上了 MOSS，但 15 秒内没有返回 session_attached：检查插件配置 mossUrl/model（${address.origin+address.pathname}），或 MOSS 服务状态；运行 npm run doctor 复检。`}),15000);
    let failureSent=false;
    /**
@@ -146,8 +182,11 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    function stop(){
     if(ended)return;ended=true;clearTimeout(attachTimer);if(keepAlive)clearInterval(keepAlive);
     browser.terminate();upstream.terminate();
+    // Wrapper change: free the session slot immediately. Waiting for the
+    // bridge/executor to settle before clearing `active` rejected every
+    // reconnect with 409 for as long as a task kept the bridge open.
+    if(active===record)active=null;done();
     Promise.resolve(bridge?.close()).catch(e=>{cleanupError=e;}).finally(()=>{
-     if(active===record)active=null;done();
      if(onCallEnd&&callLog.length)Promise.resolve().then(()=>onCallEnd(callLog)).catch(()=>{});
     });
    }
@@ -385,6 +424,11 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    browser.on('close',(code,reason)=>{dbg('browser-close',{code,reason:reason?.toString?.()??String(reason)});stop();});
    browser.on('error',stop);
   });
+ }catch(error){
+  // An exception here used to leave the client hanging on a half-open upgrade.
+  dbg('upgrade-error',{message:String(error&&error.message||error)});
+  try{socket.destroy();}catch{}
+ }
  });
  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(Number(bind.port||80),bind.hostname.replace(/[\[\]]/g,''),resolve);});
  const port=server.address().port;authority=`${bind.hostname}:${port}`;

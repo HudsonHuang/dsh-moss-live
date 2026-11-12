@@ -22,7 +22,11 @@ const hint = $('hint')
 
 const token = location.hash.slice(1)
 history.replaceState(null, '', location.pathname + location.search)
-const relay = new URLSearchParams(location.search).get('relay')
+const params = new URLSearchParams(location.search)
+const relay = params.get('relay')
+// Sent back on reconnect so the Host re-binds this conversation even if the
+// relay was restarted (plugin reload) while the call page stayed open.
+const sessionId = params.get('session') || ''
 
 let ws = null
 let ctx = null
@@ -36,6 +40,9 @@ let fatal = ''
 let reconnecting = false
 let attachedResolve = null
 let notices = 0
+// Bumped per socket so events from a socket we already gave up on cannot
+// resolve the current attempt (that made reconnects fail for the wrong reason).
+let transportGen = 0
 
 const bubbles = { user: null, assistant: null }
 const lastBubbleAt = { user: 0, assistant: 0 }
@@ -119,10 +126,13 @@ function makeSession() {
 
 function openSocket() {
   const socket = new WebSocket(socketUrl())
+  const gen = ++transportGen
+  const current = () => gen === transportGen
   socket.binaryType = 'arraybuffer'
   ws = socket
-  socket.onopen = () => setState('connecting', '已连接，等待会话')
+  socket.onopen = () => { if (current()) setState('connecting', '已连接，等待会话') }
   socket.onmessage = async event => {
+    if (!current()) return
     if (typeof event.data !== 'string') {
       session.audio(event.data)
       return
@@ -148,13 +158,14 @@ function openSocket() {
     handle(message)
   }
   socket.onclose = () => {
+    if (!current()) return
     if (attachedResolve) { const resolve = attachedResolve; attachedResolve = null; resolve(false) }
     if (ending || fatal || reconnecting) return
     if (live) void reconnect()
     else fail('本地中继没有响应：先运行 npm run doctor 检查依赖、端口和 key，再重试。')
   }
   socket.onerror = () => {
-    if (ending || fatal || reconnecting) return
+    if (!current() || ending || fatal || reconnecting) return
     if (!live) fail('连不上本地中继：先运行 npm run doctor 检查依赖、端口和 key。')
   }
   return socket
@@ -194,6 +205,17 @@ async function reconnect() {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await new Promise(resolve => setTimeout(resolve, 700 * (attempt + 1)))
     if (ending || fatal) break
+    // The relay is started lazily by /speech/call/open. After a plugin reload
+    // it is gone, so a reconnect that only opens the socket can never succeed;
+    // this call brings it back and re-binds the conversation as well.
+    if (sessionId) {
+      try {
+        await Promise.race([
+          fetch(`/speech/call/open?embed=1&session=${encodeURIComponent(sessionId)}`, { method: 'POST' }),
+          new Promise(resolve => setTimeout(resolve, 3000)),
+        ])
+      } catch { /* the socket attempt below reports the real failure */ }
+    }
     const attached = new Promise(resolve => { attachedResolve = resolve })
     openSocket()
     const ok = await Promise.race([

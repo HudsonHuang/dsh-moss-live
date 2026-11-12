@@ -28,8 +28,14 @@
   `lib/wiring-check.mjs`：启动真实中继 → attach → 注入策略与工具 → `dsh_task` →
   执行器 → 工具结果 → 朗读文本，再补一个坏帧。`npm run doctor` 默认执行它（不联网、
   不耗 key），`npm run selftest` 单独跑；`--no-wiring` 可跳过。
-- **测试。** `test/relay.test.mjs`（8 项中继行为）、`test/call-store.test.mjs`
-  （7 项存储行为），加原有错误文案测试，`npm test` 共 20 项。
+- **重连真正能用。** 断了之后重连失败有三个原因，都修了：中继要等 bridge/执行器关完
+  才释放连接槽位（这期间任何重连都吃 409）；对端已经消失但 TCP 还开着的僵尸连接会
+  永远占着槽位（现在用 pong 探测，600ms 没回应就接管）；插件重载后中继根本没在跑，
+  而页面只会重连 socket（现在先调 `/speech/call/open` 把中继拉起来、顺带重新绑定会话，
+  embed 页的 URL 里因此带上了 `session`）。接管路径上还有一个 null 解引用，
+  会让握手挂死不返回——这也是「连了但一直没反应」的来源。
+- **测试。** `test/relay.test.mjs`（10 项中继行为）、`test/call-store.test.mjs`
+  （7 项存储行为），加原有错误文案测试，`npm test` 共 22 项。
 
 ## 0.1.3 — 2026-11-11
 

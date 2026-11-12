@@ -435,8 +435,10 @@ export function apply(ctx, config = {}) {
         // injects its stream, because the shell denies getUserMedia in frames.
         const token = server.url.split('#')[1] || ''
         const relayOrigin = `ws://${settings.listen}`
+        // `session` travels with the page so a reconnect can re-bind this
+        // conversation after the relay was restarted.
         const target = embed
-          ? `/speech/app/product/embed.html?relay=${encodeURIComponent(relayOrigin)}#${token}`
+          ? `/speech/app/product/embed.html?relay=${encodeURIComponent(relayOrigin)}&session=${encodeURIComponent(sessionId)}#${token}`
           : server.url
         json(res, 200, { url: target, sessionId, embed })
       } catch (error) {

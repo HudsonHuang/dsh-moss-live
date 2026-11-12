@@ -249,3 +249,51 @@ test('a long task answers first and speaks the real result later', async () => {
     await moss.close()
   }
 })
+
+test('the page can reconnect right after its socket drops', async () => {
+  const moss = await startMockMoss()
+  const relay = await startRelay(moss, async () => '还活着')
+  const first = await connectBrowser(relay.url)
+  try {
+    await attached(first, moss)
+    // Abrupt drop: no close frame, exactly what a flaky network looks like.
+    first.socket.terminate()
+    const second = await connectBrowser(relay.url)
+    try {
+      await second.waitFor(() => second.framesOf('session_attached').length > 0, { label: 'session_attached after reconnect', timeoutMs: 5000 })
+      moss.callTool({ callId: 'call_after_reconnect', objective: '断线后还能用吗' })
+      await moss.waitFor(
+        () => moss.framesOf('conversation.item.create').find(frame => frame.item?.call_id === 'call_after_reconnect'),
+        { label: 'tool result after reconnect', timeoutMs: 5000 },
+      )
+    } finally {
+      await second.close()
+    }
+  } finally {
+    await relay.close()
+    await moss.close()
+  }
+})
+
+test('a socket that never closed cleanly does not block a reconnect', async () => {
+  const moss = await startMockMoss()
+  const relay = await startRelay(moss, async () => '还活着')
+  const first = await connectBrowser(relay.url)
+  try {
+    await attached(first, moss)
+    // Simulate a page that is gone but whose TCP connection still looks open
+    // (sleep, Wi-Fi drop): it no longer answers pings. Only a liveness probe
+    // can tell the relay that this session is dead.
+    first.socket.pong = () => {}
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const second = await connectBrowser(relay.url)
+    try {
+      await second.waitFor(() => second.framesOf('session_attached').length > 0, { label: 'takeover of a dead session', timeoutMs: 8000 })
+    } finally {
+      await second.close()
+    }
+  } finally {
+    await relay.close()
+    await moss.close()
+  }
+})
