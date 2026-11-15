@@ -9,6 +9,7 @@ import {randomBytes,timingSafeEqual} from 'node:crypto';
 import WebSocket,{WebSocketServer} from 'ws';
 import {createDelegationBridge} from '@mossai/mosslive';
 import {validateRequest,filterEvent} from './public-api.mjs';
+import {LONG_TASK_PROMISE} from '../../lib/copy.mjs';
 const assets=new Set(['js/client-demo.js','js/product-view.js','js/public-session.js','js/speaker.js','js/playback.js','js/mic.js','js/pcm.js','js/capture-worklet.js','product/index.css','product/voice.css','product/client.css','product/orb-renderer.js','product/mosi-logo.png','product/index.html']);
 const browserActions=new Set(['media.mode','mic_state','video.state','video.stream_focus','playback.chunk.completed','playback.completed','playback.stopped','session.update','conversation.item.create','response.create','ping']);
 const loopback=h=>['localhost','127.0.0.1','[::1]'].includes(h);
@@ -181,6 +182,8 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    }
    function stop(){
     if(ended)return;ended=true;clearTimeout(attachTimer);if(keepAlive)clearInterval(keepAlive);
+    for(const pending of pendingAcks.values())clearTimeout(pending.timer);
+    pendingAcks.clear();
     browser.terminate();upstream.terminate();
     // Wrapper change: free the session slot immediately. Waiting for the
     // bridge/executor to settle before clearing `active` rejected every
@@ -245,15 +248,89 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    const confirmed=new Set();
    let flushTimer=null;
    const LONG_TASK_MS=Number(process.env.DSH_MOSS_LONG_TASK_MS)||100000;
-   const COMMENTARY='\u5df2\u7ecf\u5b89\u6392\u4e0b\u53bb\u4e86\uff0c\u5230\u70b9\u6211\u628a\u7ed3\u679c\u544a\u8bc9\u4f60\u3002';
+   // Wrapper change: one shared promise copy (lib/copy.mjs) so the relay and
+   // the host fallback never promise two different things for one task.
+   const COMMENTARY=LONG_TASK_PROMISE;
    function sendCommentary(text){
     if(upstream.readyState!==WebSocket.OPEN)return;
     upstream.send(JSON.stringify({action:'session.commentary.append',content:Array.from(String(text)).slice(0,2000).join(''),status:'completed',event_id:'cmt_'+Math.random().toString(36).slice(2)}));
    }
+   /**
+    * Wrapper change: result delivery is a small state machine, not a
+    * best-effort send. Before this, deliverToolResult only fired
+    * conversation.item.create and the speak request (response.create) was
+    * triggered exclusively by MOSS echoing conversation.item.created back —
+    * one lost or delayed upstream frame and the task result was never spoken
+    * (2026-11-11 call logs: tasks finished in 1.6-25s, roughly half of the
+    * results never announced). Now each call_id goes
+    *   sent -> (echo -> speak)
+    *        | (ack timeout -> one retry -> speak on echo)
+    *        | (second ack timeout -> force response.create anyway).
+    *
+    * The result text is recorded by the caller with recordHistory('result')
+    * before delivery, so even the final failure path leaves an audit trail.
+    */
+   const RESULT_ACK_TIMEOUT_MS=(()=>{
+    const value=Number(process.env.DSH_MOSS_RESULT_ACK_TIMEOUT_MS);
+    // Default 4s: longer than a slow echo round-trip, short enough that a
+    // silent user never waits more than ~8s (retry + flush debounce) for a
+    // result that has already landed locally.
+    return Number.isFinite(value)&&value>=100?value:4000;
+   })();
+   const pendingAcks=new Map();
+   function armAck(id){
+    const pending=pendingAcks.get(id);if(!pending)return;
+    clearTimeout(pending.timer);
+    pending.timer=setTimeout(()=>ackTimeout(id),RESULT_ACK_TIMEOUT_MS);
+    pending.timer.unref?.();
+   }
+   function ackTimeout(id){
+    const pending=pendingAcks.get(id);if(!pending)return;
+    if(pending.attempts<2){
+     // Retry choice: rebuild the item instead of jumping straight to
+     // response.create. If the dropped frame was the create itself (the
+     // likelier failure mode), a bare response.create would ask MOSS to
+     // answer without any tool output at all. Resending is safe in the other
+     // mode too (create landed, echo lost): the item carries a stable
+     // `out_<call_id>` id so an id-honouring MOSS upserts instead of
+     // duplicating, and worst case the model sees the same output twice —
+     // far less harmful than a permanently silent result.
+     pending.attempts++;
+     dbg('result-ack-retry',{callId:id,attempt:pending.attempts});
+     sendToolOutput(id,pending.output);
+     armAck(id);
+     return;
+    }
+    // Final fallback: MOSS never echoed at all. Force the speak request
+    // anyway — an unacknowledged result must never become a silent loss. If
+    // MOSS genuinely did not register the item it may answer without the
+    // tool output, but the result is already recorded in the call history.
+    clearTimeout(pending.timer);
+    pendingAcks.delete(id);
+    dbg('result-ack-forced',{callId:id});
+    confirmed.add(id);
+    flushResponseCreate();
+   }
+   function sendToolOutput(id,output){
+    if(upstream.readyState!==WebSocket.OPEN)return false;
+    upstream.send(JSON.stringify({action:'conversation.item.create',item:{type:'function_call_output',call_id:id,output,id:'out_'+id}}));
+    return true;
+   }
    function deliverToolResult(id,output){
-    if(upstream.readyState!==WebSocket.OPEN)return;
-    upstream.send(JSON.stringify({action:'conversation.item.create',item:{type:'function_call_output',call_id:id,output:String(output??'').slice(0,2000)}}));
+    const text=String(output??'').slice(0,2000);
     taskStatus(id,'returning');
+    const previous=pendingAcks.get(id);
+    if(previous)clearTimeout(previous.timer);
+    const pending={attempts:1,timer:null,output:text};
+    pendingAcks.set(id,pending);
+    if(!sendToolOutput(id,text)){
+     // Nothing can be delivered on a dead socket; the caller already
+     // recorded the result, so this is a logged dead end, not a silent one.
+     pendingAcks.delete(id);
+     dbg('result-delivery-dead',{callId:id});
+     return;
+    }
+    armAck(id);
    }
    function flushResponseCreate(){
     if(flushTimer)clearTimeout(flushTimer);
@@ -277,7 +354,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     const running=inflight.get(key);
     if(running){running.callIds.add(id);taskStatus(id,'running');return;}
     const cached=recentResults.get(key);
-    if(cached&&cached.at>Date.now()-120000){deliverToolResult(id,cached.output);flushResponseCreate();return;}
+    if(cached&&cached.at>Date.now()-120000){recordHistory('result',cached.output);deliverToolResult(id,cached.output);flushResponseCreate();return;}
     const controller=new AbortController();
     const entry={callIds:new Set([id]),controller,objective,startedAt:Date.now(),status:'running',output:''};
     taskLog.set(key,entry);
@@ -306,6 +383,9 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       return;
      }
      const text=String(raced??'');
+     // Wrapper change: the fast path records the result just like the slow
+     // path does — before this, a result that never got spoken left no trace.
+     recordHistory('result',text);
      recentResults.set(key,{output:text,at:Date.now()});
      entry.status='done';entry.output=text;entry.endedAt=Date.now();
      if(!controller.signal.aborted)for(const callId of ids)deliverToolResult(callId,text);
@@ -337,8 +417,21 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       return;
      }
      if(raw.action==='conversation.item.created'&&raw.data&&raw.data.item&&raw.data.item.call_id){
-      confirmed.add(raw.data.item.call_id);
-      flushResponseCreate();
+      // Wrapper change: only the echo of our own function_call_output item may
+      // open the speak gate. MOSS can echo the function_call item too (common
+      // for OpenAI-Realtime-style protocols); treating that as the ack fired
+      // response.create before the tool output had even been submitted — the
+      // model would answer without the result, and the real speak request then
+      // competed with a stale one. A late echo after the forced fallback is
+      // likewise ignored (the pending delivery already settled), so a result
+      // is never announced twice.
+      const item=raw.data.item;
+      const pending=item.type==='function_call_output'?pendingAcks.get(item.call_id):null;
+      if(pending){
+       clearTimeout(pending.timer);pendingAcks.delete(item.call_id);
+       confirmed.add(item.call_id);
+       flushResponseCreate();
+      }
      }
      if(raw.action==='response.function_call.cancel_requested'&&raw.data){
       // Wrapper change: cancel is scoped to one call. Aborting every in-flight

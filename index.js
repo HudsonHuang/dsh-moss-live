@@ -18,6 +18,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, extname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createCallStore } from './lib/call-store.mjs'
+import { LATE_RESULT_GIVE_UP } from './lib/copy.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -33,6 +34,13 @@ function loadRuntime() {
 }
 
 const RUNTIME_DEPENDENCIES = ['ws', '@mossai/mosslive']
+
+/**
+ * Wrapper change: default budget for late result recovery — how long the
+ * fallback executor keeps waiting for a reply after the first wait timeout so
+ * it can still be spoken and recorded (see waitWithLateRecovery).
+ */
+export const LATE_RESULT_MAX_MS = 15 * 60 * 1000
 
 /** Name of the first dependency the relay needs that cannot be resolved, or ''. */
 export function missingRuntimeDependency() {
@@ -84,6 +92,9 @@ const DEFAULTS = {
   keyFile: '.moss-api-key',
   user: 'dsh-voice-user',
   sessionTimeoutMs: 180000,
+  // Wrapper change: how long the fallback executor keeps waiting for a late
+  // reply after the first wait timeout, so the result can still be spoken.
+  lateResultMaxMs: LATE_RESULT_MAX_MS,
   callsDir: '',
   subagentProviders: ['spawn', 'fork'],
 }
@@ -189,6 +200,37 @@ function extractReply(waited) {
     if (parts.length) text = parts.join('\n')
   }
   return text.trim()
+}
+
+/**
+ * Wait for a session reply and keep waiting past the first wait timeout, so a
+ * late result is still returned to the caller — and thereby spoken and
+ * recorded by the relay's long-task commentary path — instead of being
+ * dropped the moment the wait budget expires.
+ *
+ * Wrapper change: before this, `run()` answered 「这个任务还在跑，我过一会儿再把
+ * 结果告诉你」 at the first wait timeout and never looked at the session again:
+ * a second, contradicting promise on top of the relay's long-task one, and the
+ * real result was never delivered. Now consecutive wait slices keep covering
+ * the session until the reply lands or `maxLateMs` is exhausted; the only
+ * promise copy is LONG_TASK_PROMISE (lib/copy.mjs), and it is kept.
+ */
+export async function waitWithLateRecovery(wait, { sessionId, afterSeq = 0, timeoutMs, maxLateMs = LATE_RESULT_MAX_MS, maxMessages = 80 } = {}) {
+  let seq = afterSeq
+  let budget = Math.max(0, Number(maxLateMs) || 0)
+  const slice = Math.max(1, Number(timeoutMs) || 1)
+  for (;;) {
+    const waited = await wait({ sessionId, timeoutMs: slice, afterSeq: seq, maxMessages })
+    if (!waited || waited.reason !== 'timeout') return waited
+    // Skip past records this slice already saw, so the next one only waits for
+    // what is new (harmless no-op when the records carry no seq).
+    for (const record of waited.output && Array.isArray(waited.output.records) ? waited.output.records : []) {
+      const value = Number(record && record.seq)
+      if (Number.isFinite(value) && value > seq) seq = value
+    }
+    budget -= slice
+    if (budget <= 0) return waited
+  }
 }
 
 function readKeyFile(path) {
@@ -337,18 +379,26 @@ export function apply(ctx, config = {}) {
         clientTimeZone: 'Asia/Shanghai',
       }, signal)
 
-      const waited = await ctx.sessionController.wait({
-        sessionId,
-        timeoutMs: task.timeoutMs || settings.sessionTimeoutMs,
-        afterSeq,
-        maxMessages: 80,
-      }, signal)
+      const waited = await waitWithLateRecovery(
+        options => ctx.sessionController.wait(options, signal),
+        {
+          sessionId,
+          afterSeq,
+          timeoutMs: task.timeoutMs || settings.sessionTimeoutMs,
+          maxLateMs: settings.lateResultMaxMs,
+          maxMessages: 80,
+        },
+      )
 
       if (waited.reason === 'input-required') {
         return '这个任务在 DSH 里等你确认一下（审批或提问），处理完我马上继续。'
       }
       if (waited.reason === 'timeout') {
-        return '这个任务还在跑，我过一会儿再把结果告诉你。'
+        // Late recovery exhausted its budget. Say only what is true: the reply
+        // lives in the DSH conversation, but no further spoken delivery is
+        // promised. This replaces 「我过一会儿再把结果告诉你」 — a promise the
+        // old code never kept.
+        return LATE_RESULT_GIVE_UP
       }
       const reply = extractReply(waited)
       return reply || '做完了，但这次没有产出可以直接念出来的结论，详情看对话里的记录。'
