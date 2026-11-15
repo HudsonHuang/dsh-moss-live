@@ -19,6 +19,10 @@ import { startLocalClient } from '../vendor/runtime/server.mjs'
 import { waitWithLateRecovery } from '../index.js'
 import { LONG_TASK_PROMISE, LATE_RESULT_GIVE_UP } from '../lib/copy.mjs'
 
+// P2-1: test runs must not append debug lines into the source tree.
+process.env.DSH_MOSS_RELAY_DEBUG_LOG = join(tmpdir(), `dsh-delivery-test-debug-${process.pid}.jsonl`)
+process.env.DSH_MOSS_RUN_DEBUG_LOG = join(tmpdir(), `dsh-delivery-test-run-${process.pid}.jsonl`)
+
 const TOKEN = 'b'.repeat(64)
 
 async function startRelay(moss, run, extra = {}) {

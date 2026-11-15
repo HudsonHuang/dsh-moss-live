@@ -3,12 +3,16 @@ import {readFile} from 'node:fs/promises';
 import {appendFileSync,mkdirSync} from 'node:fs';
 import {join as joinPath} from 'node:path';
 import {fileURLToPath} from 'node:url';
-const DBG=fileURLToPath(new URL('../.relay-debug.jsonl',import.meta.url));
-const dbg=(kind,payload)=>{try{appendFileSync(DBG,JSON.stringify({t:new Date().toISOString(),kind,...payload})+'\n')}catch{}};
+// Wrapper change: the debug trail is size-rotated (2MB x 3, lib/rotating-log)
+// and its target can be overridden (DSH_MOSS_RELAY_DEBUG_LOG: a path, or
+// 'off') so test runs write into a temp directory instead of the source tree.
+const DBG_DEFAULT=()=>fileURLToPath(new URL('../.relay-debug.jsonl',import.meta.url));
+const dbg=(kind,payload)=>{appendJsonLine(logTargetFromEnv(process.env.DSH_MOSS_RELAY_DEBUG_LOG,DBG_DEFAULT()),{t:new Date().toISOString(),kind,...payload})};
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 import WebSocket,{WebSocketServer} from 'ws';
 import {createDelegationBridge} from '@mossai/mosslive';
 import {validateRequest,filterEvent} from './public-api.mjs';
+import {appendJsonLine,logTargetFromEnv} from '../../lib/rotating-log.mjs';
 import {LONG_TASK_PROMISE} from '../../lib/copy.mjs';
 const assets=new Set(['js/client-demo.js','js/product-view.js','js/public-session.js','js/speaker.js','js/playback.js','js/mic.js','js/pcm.js','js/capture-worklet.js','product/index.css','product/voice.css','product/client.css','product/orb-renderer.js','product/mosi-logo.png','product/index.html']);
 const browserActions=new Set(['media.mode','mic_state','video.state','video.stream_focus','playback.chunk.completed','playback.completed','playback.stopped','session.update','conversation.item.create','response.create','ping']);
@@ -184,6 +188,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     if(ended)return;ended=true;clearTimeout(attachTimer);if(keepAlive)clearInterval(keepAlive);
     for(const pending of pendingAcks.values())clearTimeout(pending.timer);
     pendingAcks.clear();
+    if(inlineTimer){clearTimeout(inlineTimer);inlineTimer=null;}
     browser.terminate();upstream.terminate();
     // Wrapper change: free the session slot immediately. Waiting for the
     // bridge/executor to settle before clearing `active` rejected every
@@ -238,7 +243,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     if(finished.length)parts.push(`已完成 ${finished.length} 个：`+finished.slice(-3).join('；'));
     return Array.from(parts.join('。')).slice(0,1900).join('');
    }
-   const HOST_TOOL={type:'function',name:'dsh_task',description:'把需要查询、执行或涉及外部世界、实时信息、本机文件与项目的请求交给 DSH 后台执行，返回纯文本结果。For offline files needing precise timestamps, prefer the agent-ear skill.',parameters:{type:'object',properties:{objective:{type:'string',description:'要完成的任务，包含必要的上下文'}},required:['objective']},execution_mode:'async_effect',read_only:false};
+   const HOST_TOOL={type:'function',name:'dsh_task',description:'把需要查询、执行或涉及外部世界、实时信息、本机文件与项目的请求交给 DSH 后台执行，返回纯文本结果。硬性要求：凡是「查/搜/做/订/提醒/找/算」等有明确产出的用户请求，一律调用本工具转交，不要凭记忆直接回答或编造结果；只有闲聊、确认和澄清性追问可以不调用。For offline files needing precise timestamps, prefer the agent-ear skill.',parameters:{type:'object',properties:{objective:{type:'string',description:'要完成的任务，包含必要的上下文'}},required:['objective']},execution_mode:'async_effect',read_only:false};
    const SLOW={};
    const settingsTimeout=()=>110000;
    const recentResults=new Map();
@@ -278,6 +283,44 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     return Number.isFinite(value)&&value>=100?value:4000;
    })();
    const pendingAcks=new Map();
+   /**
+    * Wrapper change (mechanism, not prompt-wish): the front model sometimes
+    * answers a task-shaped request inline instead of delegating to dsh_task.
+    * A turn is tracked from input.transcript.done to its answer; if the answer
+    * is substantial and no tool was called within a short grace window, the
+    * turn is flagged `answered_inline` in the audit trail and the model gets
+    * one silent system reminder (capped), so the behaviour is corrected and at
+    * minimum always recorded. A short grace window tolerates "speak first,
+    * delegate right after".
+    */
+   const INLINE_ANSWER_MIN_CHARS=40;
+   const INLINE_GRACE_MS=(()=>{const v=Number(process.env.DSH_MOSS_INLINE_GRACE_MS);return Number.isFinite(v)&&v>=0?v:2500})();
+   let turnOpen=false,turnSawTool=false,inlineTimer=null,inlineNudges=0;
+   function noteToolCall(){turnSawTool=true;if(inlineTimer){clearTimeout(inlineTimer);inlineTimer=null;}}
+   function maybeFlagInline(text){
+    if(!turnOpen||turnSawTool)return;
+    if(Array.from(String(text||'')).length<INLINE_ANSWER_MIN_CHARS)return;
+    if(inlineTimer)clearTimeout(inlineTimer);
+    inlineTimer=setTimeout(()=>{
+     inlineTimer=null;
+     if(!turnOpen||turnSawTool)return;
+     recordHistory('audit','answered_inline: '+String(text).replace(/\s+/g,' ').slice(0,300));
+     dbg('answered-inline',{chars:Array.from(String(text)).length});
+     nudgeDelegation();
+    },INLINE_GRACE_MS);
+    inlineTimer.unref?.();
+   }
+   function nudgeDelegation(){
+    if(inlineNudges>=3||upstream.readyState!==WebSocket.OPEN)return;
+    inlineNudges++;
+    // Silent system note (no response.create): it steers the next turn without
+    // speaking at the user. Best effort — the audit record above is the
+    // guaranteed half of the mechanism.
+    try{
+     upstream.send(JSON.stringify({action:'conversation.item.create',item:{type:'message',role:'system',content:[{type:'input_text',text:'（系统提醒：需要查询、执行、订票、定时提醒或访问外部信息的用户请求必须调用 dsh_task 交给后台执行，不要凭记忆直接回答；刚才有一轮回答没有转交，之后的此类请求请调用 dsh_task。）'}]}}));
+    }catch{}
+    dbg('delegation-nudge',{count:inlineNudges});
+   }
    function armAck(id){
     const pending=pendingAcks.get(id);if(!pending)return;
     clearTimeout(pending.timer);
@@ -344,6 +387,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    }
    const normalize=text=>Array.from(String(text).replace(/\s+/g,'')).join('');
    function handleHostTool(call){
+    noteToolCall();
     if(typeof run!=='function')return;
     const id=call.call_id;
     let args={};try{args=JSON.parse(call.arguments||'{}')}catch{}
@@ -403,10 +447,11 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     try{
      if(binary){if(browser.readyState===WebSocket.OPEN)browser.send(bytes,{binary:true});return;}
      const raw=JSON.parse(bytes.toString());
-     if(raw.action==='input.transcript.done')recordHistory('user',raw.data?.text);
-     if(raw.action==='output.transcript.done')recordHistory('assistant',raw.data?.text);
+     if(raw.action==='input.transcript.done'){recordHistory('user',raw.data?.text);turnOpen=true;turnSawTool=false;}
+     if(raw.action==='output.transcript.done'){recordHistory('assistant',raw.data?.text);maybeFlagInline(raw.data?.text);}
      if(raw.action==='session.delegation.created')recordHistory('task',raw.data?.objective);
      if(raw.action==='response.function_call_arguments.done'&&raw.data&&raw.data.name==='dsh_tasks'){
+       noteToolCall();
       const callId=raw.data.call_id;
       deliverToolResult(callId,statusText());
       flushResponseCreate();
@@ -478,7 +523,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
      }
      if(event.action.startsWith('session.delegation.')||event.action.endsWith('.appended'))return;
      if(browser.readyState===WebSocket.OPEN)browser.send(JSON.stringify(event).split(apiKey).join('[redacted]'));
-    }catch(error){dbg('dispatch-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了 MOSS 的一条消息（通话继续）：'+(error&&error.message||error)+'。详情见插件目录 vendor/.relay-debug.jsonl。'});}
+    }catch(error){dbg('dispatch-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了 MOSS 的一条消息（通话继续）：'+(error&&error.message||error)+'。详见插件调试日志（vendor/.relay-debug.jsonl 或 DSH_MOSS_RELAY_DEBUG_LOG）。'});}
    });
    browser.on('message',(bytes,binary)=>{
     try{
@@ -497,7 +542,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       upstream.send(JSON.stringify(event));
      }
      else upstream.send(bytes,{binary:true});
-    }catch(error){dbg('browser-input-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了页面的一条消息（通话继续）：'+(error&&error.message||error)+'。详情见插件目录 vendor/.relay-debug.jsonl。'});}
+    }catch(error){dbg('browser-input-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了页面的一条消息（通话继续）：'+(error&&error.message||error)+'。详见插件调试日志（vendor/.relay-debug.jsonl 或 DSH_MOSS_RELAY_DEBUG_LOG）。'});}
    });
    upstream.on('unexpected-response',(request,response)=>{
     dbg('upstream-http',{statusCode:response.statusCode,where:address.origin+address.pathname});
