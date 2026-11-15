@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.4 — 2026-11-12
+## 0.1.4 — 2026-11-16
 
 - **通话记录界面。** 每通电话结束时写两份文件：`YYYYMMDD-HHMMSS.md` 供人读，
   `YYYYMMDD-HHMMSS.json` 供面板读。数据落在 `callsDir`（默认
@@ -43,8 +43,31 @@
   `output.transcript.updated`，旧逻辑会用更短的 partial 覆盖全文。新增
   `vendor/web/js/transcript-state.js`：按 run/turn 分槽，`done` 为准，迟到或重复的
   partial 一律忽略（`test/transcript.test.mjs` 覆盖乱序、重复、跨轮）。
+- **结果播报有了交付保证。** 真实日志对账发现约半数任务结果从未被播报（9 个任务
+  只有 2 个被念出来），根因是 `deliverToolResult` 把结果交还 MOSS 后只等回显、
+  没有超时兜底。现在交付走状态机：等 `conversation.item.created` 回显 4 秒
+  （`DSH_MOSS_RESULT_ACK_TIMEOUT_MS` 可调）→ 超时以幂等 item id 重建重试一次 →
+  仍无回显则强制 `response.create` 兜底播报；迟到回显不重复念。顺带修掉一个竞态：
+  回显门闩以前不判 item 类型，MOSS 回显 `function_call` 会让结果在提交前就被
+  过早播报。所有路径（含 fast-path）都写 `recordHistory('result')`，结果丢不了账。
+- **长任务只有一个承诺。** 以前 100 秒任务定时器说「已经安排下去了」、180 秒
+  `sessionTimeoutMs` 又说「还在跑」，之后真结果永不补播。现在承诺收敛为
+  「跑完了我把结果说给你」，迟到结果由 `waitWithLateRecovery` 持续等待并补播报
+  （预算 15 分钟，`lib/copy.mjs` 是文案单一来源）。
+- **前模型不再抢答。** 除了会话策略提示词，中继逐轮跟踪「回答了但没调工具」的
+  抢答行为：落盘 `audit: answered_inline`，并给模型发一次静默 system 纠正提醒
+  （每通上限 3 次）；`dsh_task` 工具描述加了硬性转交规则。
+- **子代理 API 契约有测试了。** 任务执行器重构为可测的 `createTaskRunner`，覆盖
+  `subagents.list` 消失、`startActivation` 参数形状、抛错降级主会话三种形态，
+  API 漂移不再靠日志发现。
+- **杂项加固。** 令牌迁出插件包目录（只读安装不再重连 403，旧令牌一次性迁移）；
+  调试日志 2MB×3 轮转且可重定向（测试不再污染源码树）；`clientTimeZone` 不再
+  硬编码东八区；`/speech/calls` 等本地路由加 token/Origin 校验。
 - **测试。** `test/relay.test.mjs`（10 项中继行为）、`test/call-store.test.mjs`
-  （7 项存储行为）、`test/transcript.test.mjs`（8 项）、`test/provider.test.mjs`（5 项），加原有错误文案测试，`npm test` 共 35 项。
+  （7 项存储行为）、`test/transcript.test.mjs`（8 项）、`test/provider.test.mjs`（5 项），
+  加原有错误文案测试与新增 `test/delivery.test.mjs`（8 项交付保证与故障注入）、
+  `test/delegate.test.mjs`（4 项委派）、`test/host-contract.test.mjs`（8 项契约/令牌/鉴权/轮转），
+  `npm test` 共 59 项。
 
 ## 0.1.3 — 2026-11-11
 
