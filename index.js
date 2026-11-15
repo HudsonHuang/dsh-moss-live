@@ -12,12 +12,14 @@
  * Nothing else of MOSS is reimplemented: duplex audio, VAD, barge-in and the
  * delegation protocol all stay in the official demo/SDK.
  */
-import { randomUUID } from 'node:crypto'
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, extname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createCallStore } from './lib/call-store.mjs'
+import { appendJsonLine, logTargetFromEnv } from './lib/rotating-log.mjs'
+import { LATE_RESULT_GIVE_UP } from './lib/copy.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -33,6 +35,13 @@ function loadRuntime() {
 }
 
 const RUNTIME_DEPENDENCIES = ['ws', '@mossai/mosslive']
+
+/**
+ * Wrapper change: default budget for late result recovery — how long the
+ * fallback executor keeps waiting for a reply after the first wait timeout so
+ * it can still be spoken and recorded (see waitWithLateRecovery).
+ */
+export const LATE_RESULT_MAX_MS = 15 * 60 * 1000
 
 /** Name of the first dependency the relay needs that cannot be resolved, or ''. */
 export function missingRuntimeDependency() {
@@ -83,7 +92,12 @@ const DEFAULTS = {
   apiKey: '',
   keyFile: '.moss-api-key',
   user: 'dsh-voice-user',
+  // Wrapper change: '' follows the host timezone (Intl), or pin one explicitly.
+  clientTimeZone: '',
   sessionTimeoutMs: 180000,
+  // Wrapper change: how long the fallback executor keeps waiting for a late
+  // reply after the first wait timeout, so the result can still be spoken.
+  lateResultMaxMs: LATE_RESULT_MAX_MS,
   callsDir: '',
   subagentProviders: ['spawn', 'fork'],
 }
@@ -121,6 +135,7 @@ const SESSION_POLICY = {
     '三、其他。',
     '7. 用户问进展时调用 dsh_tasks，用口语汇总。',
     '8. 用户问你是谁或用什么模型：听和说是 MOSS-Live，思考和执行是 DSH 上的 DeepSeek；不要自称「小默」。',
+    '9. 判断标准：用户要的是「查/做/订/提醒/找/算」这类有明确产出的结果，一律调 dsh_task 转交；只有闲聊、确认、澄清性追问才直接回答。宁可多转交，不要抢答。',
   ].join('\n'),
   persona: {
     name: 'DSH 语音助手',
@@ -191,6 +206,37 @@ function extractReply(waited) {
   return text.trim()
 }
 
+/**
+ * Wait for a session reply and keep waiting past the first wait timeout, so a
+ * late result is still returned to the caller — and thereby spoken and
+ * recorded by the relay's long-task commentary path — instead of being
+ * dropped the moment the wait budget expires.
+ *
+ * Wrapper change: before this, `run()` answered 「这个任务还在跑，我过一会儿再把
+ * 结果告诉你」 at the first wait timeout and never looked at the session again:
+ * a second, contradicting promise on top of the relay's long-task one, and the
+ * real result was never delivered. Now consecutive wait slices keep covering
+ * the session until the reply lands or `maxLateMs` is exhausted; the only
+ * promise copy is LONG_TASK_PROMISE (lib/copy.mjs), and it is kept.
+ */
+export async function waitWithLateRecovery(wait, { sessionId, afterSeq = 0, timeoutMs, maxLateMs = LATE_RESULT_MAX_MS, maxMessages = 80 } = {}) {
+  let seq = afterSeq
+  let budget = Math.max(0, Number(maxLateMs) || 0)
+  const slice = Math.max(1, Number(timeoutMs) || 1)
+  for (;;) {
+    const waited = await wait({ sessionId, timeoutMs: slice, afterSeq: seq, maxMessages })
+    if (!waited || waited.reason !== 'timeout') return waited
+    // Skip past records this slice already saw, so the next one only waits for
+    // what is new (harmless no-op when the records carry no seq).
+    for (const record of waited.output && Array.isArray(waited.output.records) ? waited.output.records : []) {
+      const value = Number(record && record.seq)
+      if (Number.isFinite(value) && value > seq) seq = value
+    }
+    budget -= slice
+    if (budget <= 0) return waited
+  }
+}
+
 function readKeyFile(path) {
   if (!path) return ''
   try {
@@ -201,39 +247,76 @@ function readKeyFile(path) {
   }
 }
 
-/** Stable per-install token so an open call page survives a relay restart. */
-function relayToken() {
-  const file = join(HERE, '.relay-token')
+/**
+ * Stable per-install token so an open call page survives a relay restart.
+ *
+ * Wrapper change: it used to live in the package directory, which is read-only
+ * for a published plugin — the write silently failed, every restart minted a
+ * random token, and any reconnecting call page got 403 forever. The token now
+ * lives next to the calls directory (user-writable), and an old package-dir
+ * token is migrated once so open pages survive the upgrade. If even the user
+ * directory is unwritable a random per-start token is returned (logged), which
+ * degrades to the old behaviour instead of throwing.
+ */
+export function resolveRelayToken({ dir, legacyFile = '', debug = () => {} }) {
+  const file = join(dir, '.relay-token')
+  const valid = value => /^[0-9a-f]{64}$/.test(String(value || '').trim())
   try {
     const existing = readFileSync(file, 'utf8').trim()
-    if (/^[0-9a-f]{64}$/.test(existing)) return existing
-  } catch { /* create below */ }
-  const token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
-  try { writeFileSync(file, token + '\n', { mode: 0o600 }) } catch { /* fall back to a random one */ }
+    if (valid(existing)) return existing
+  } catch { /* create or migrate below */ }
+  let token = ''
+  if (legacyFile && legacyFile !== file) {
+    try {
+      const legacy = readFileSync(legacyFile, 'utf8').trim()
+      if (valid(legacy)) token = legacy
+    } catch { /* no legacy install */ }
+  }
+  if (!token) token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(file, token + '\n', { mode: 0o600 })
+  } catch (error) {
+    debug({ mode: 'relay-token-unwritable', error: String(error && error.message ? error.message : error) })
+  }
   return token
 }
 
+/**
+ * Wrapper change: /speech/calls and /speech/call/sandbox* expose call
+ * recordings and can create or archive sessions, so they must not answer
+ * arbitrary callers. Rule: loopback only (the harness UI is local) AND either
+ * the relay token (x-dsh-speech-token header) or the harness UI's own Origin.
+ * Residual risk is accepted and documented: a same-user local process can read
+ * the token file itself, so this raises the bar for remote and casual callers
+ * rather than being a hard sandbox.
+ */
+export function localRequestAllowed(req, { token = '', origins = [] } = {}) {
+  const remote = String(req.socket?.remoteAddress || '')
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote)) return false
+  const given = Buffer.from(String(req.headers?.['x-dsh-speech-token'] || ''))
+  const expected = Buffer.from(String(token || ''))
+  if (given.length && expected.length && given.length === expected.length && timingSafeEqual(given, expected)) return true
+  const origin = String(req.headers?.origin || '')
+  return Boolean(origin) && origins.includes(origin)
+}
+
 function debugLog(ctx, entry) {
-  try {
-    appendFileSync(join(HERE, '.run-debug.jsonl'), JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n')
-  } catch { /* diagnostics only */ }
+  // Wrapper change: size-rotated (2MB x 3) and redirectable
+  // (DSH_MOSS_RUN_DEBUG_LOG: a path, or 'off') so tests never write the tree.
+  appendJsonLine(logTargetFromEnv(process.env.DSH_MOSS_RUN_DEBUG_LOG, join(HERE, '.run-debug.jsonl')), { at: new Date().toISOString(), ...entry })
   ctx.logger?.info?.('speech agent: ' + JSON.stringify(entry))
 }
 
-export function apply(ctx, config = {}) {
-  const settings = { ...DEFAULTS, ...config }
-  const apiKey = settings.apiKey || process.env.MOSS_API_KEY || readKeyFile(settings.keyFile)
-  const callsDir = resolveCallsDir(settings)
-  const callStore = createCallStore({ dir: callsDir, legacyDir: join(HERE, 'calls') })
-  try { callStore.migrateLegacy() } catch { /* history stays empty, nothing else breaks */ }
-  const state = { server: null, starting: null, boundSessionId: null, sandboxSessionId: null, subagentDisabled: false }
-  const missingDependency = missingRuntimeDependency()
-  if (missingDependency) {
-    // The panel still opens; clicking the phone button reports the fix instead
-    // of the plugin silently failing to import.
-    ctx.logger?.warn?.(`speech agent: 缺少运行时依赖 ${missingDependency}。在插件目录 ${HERE} 执行 npm ci；运行 npm run doctor 可检查。`)
-  }
-
+/**
+ * Wrapper change: the task runner is built by an exported factory so the host
+ * contract can be tested without booting the relay — the exact shapes of
+ * `ctx.subagents` (getProvider/startActivation), the prompt/wait pair, and the
+ * degradation behaviour that a DSH API drift used to break at runtime
+ * (ctx.subagents.list is not a function, 2026-11-12: four tasks silently fell
+ * back to the main session).
+ */
+export function createTaskRunner({ ctx, settings, state, debug = () => {} }) {
   const providerCandidates = () => [...new Set([
     ...(Array.isArray(settings.subagentProviders) ? settings.subagentProviders : []),
     ...DEFAULTS.subagentProviders,
@@ -308,14 +391,14 @@ export function apply(ctx, config = {}) {
       try {
         const viaSubagent = await runInSubagent(task, { signal })
         if (viaSubagent !== null) {
-          debugLog(ctx, { mode: 'subagent', provider: subagentProvider() })
+          debug({ mode: 'subagent', provider: subagentProvider() })
           return viaSubagent
         }
         state.subagentDisabled = true
-        debugLog(ctx, { mode: 'fallback', reason: 'no-provider-or-parent', candidates: providerCandidates() })
+        debug({ mode: 'fallback', reason: 'no-provider-or-parent', candidates: providerCandidates() })
       } catch (error) {
         if (signal.aborted) throw error
-        debugLog(ctx, { mode: 'fallback', reason: 'subagent-error', error: String(error && error.message ? error.message : error) })
+        debug({ mode: 'fallback', reason: 'subagent-error', error: String(error && error.message ? error.message : error) })
       }
     }
 
@@ -334,21 +417,29 @@ export function apply(ctx, config = {}) {
         sessionId,
         mode: 'queue',
         content: [{ type: 'text', text: buildPrompt(task) }],
-        clientTimeZone: 'Asia/Shanghai',
+        clientTimeZone: settings.clientTimeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, signal)
 
-      const waited = await ctx.sessionController.wait({
-        sessionId,
-        timeoutMs: task.timeoutMs || settings.sessionTimeoutMs,
-        afterSeq,
-        maxMessages: 80,
-      }, signal)
+      const waited = await waitWithLateRecovery(
+        options => ctx.sessionController.wait(options, signal),
+        {
+          sessionId,
+          afterSeq,
+          timeoutMs: task.timeoutMs || settings.sessionTimeoutMs,
+          maxLateMs: settings.lateResultMaxMs,
+          maxMessages: 80,
+        },
+      )
 
       if (waited.reason === 'input-required') {
         return '这个任务在 DSH 里等你确认一下（审批或提问），处理完我马上继续。'
       }
       if (waited.reason === 'timeout') {
-        return '这个任务还在跑，我过一会儿再把结果告诉你。'
+        // Late recovery exhausted its budget. Say only what is true: the reply
+        // lives in the DSH conversation, but no further spoken delivery is
+        // promised. This replaces 「我过一会儿再把结果告诉你」 — a promise the
+        // old code never kept.
+        return LATE_RESULT_GIVE_UP
       }
       const reply = extractReply(waited)
       return reply || '做完了，但这次没有产出可以直接念出来的结论，详情看对话里的记录。'
@@ -356,6 +447,38 @@ export function apply(ctx, config = {}) {
       signal.removeEventListener('abort', onAbort)
     }
   }
+
+  return { run, runInSubagent, subagentProvider, providerCandidates }
+}
+
+export function apply(ctx, config = {}) {
+  const settings = { ...DEFAULTS, ...config }
+  const apiKey = settings.apiKey || process.env.MOSS_API_KEY || readKeyFile(settings.keyFile)
+  const callsDir = resolveCallsDir(settings)
+  const callStore = createCallStore({ dir: callsDir, legacyDir: join(HERE, 'calls') })
+  try { callStore.migrateLegacy() } catch { /* history stays empty, nothing else breaks */ }
+
+  const relayTokenValue = resolveRelayToken({
+    dir: dirname(callsDir),
+    legacyFile: join(HERE, '.relay-token'),
+    debug: entry => debugLog(ctx, entry),
+  })
+  const accessOrigins = [(() => { try { return ctx.webServer.getOrigin() } catch { return '' } })(), 'dsh-app://app'].filter(Boolean)
+  /** Auth middleware for the routes that expose recordings or sessions. */
+  const requireAuth = (req, res) => {
+    if (localRequestAllowed(req, { token: relayTokenValue, origins: accessOrigins })) return true
+    json(res, 403, { error: { code: 'FORBIDDEN', message: '需要本地调用凭证：请从 DSH 的语音面板访问，或在请求头 x-dsh-speech-token 带上 .relay-token 的值。' } })
+    return false
+  }
+  const state = { server: null, starting: null, boundSessionId: null, sandboxSessionId: null, subagentDisabled: false }
+  const missingDependency = missingRuntimeDependency()
+  if (missingDependency) {
+    // The panel still opens; clicking the phone button reports the fix instead
+    // of the plugin silently failing to import.
+    ctx.logger?.warn?.(`speech agent: 缺少运行时依赖 ${missingDependency}。在插件目录 ${HERE} 执行 npm ci；运行 npm run doctor 可检查。`)
+  }
+
+  const { run } = createTaskRunner({ ctx, settings, state, debug: entry => debugLog(ctx, entry) })
 
   /** After each call, write a Markdown record and leave only its path in chat. */
   async function writeCallRecord(entries) {
@@ -391,7 +514,7 @@ export function apply(ctx, config = {}) {
       user: settings.user,
       delegation: 'client',
       run,
-      token: relayToken(),
+      token: relayTokenValue,
       historyDir: join(callsDir, '.raw'),
       onCallEnd: writeCallRecord,
       frameAncestors: (() => {
@@ -472,6 +595,7 @@ export function apply(ctx, config = {}) {
     kind: 'exact',
     path: '/speech/call/sandbox',
     handler: async (req, res) => {
+      if (!requireAuth(req, res)) return
       if (!apiKey) {
         json(res, 400, { error: { message: '缺少 MOSS API Key' } })
         return
@@ -500,6 +624,7 @@ export function apply(ctx, config = {}) {
     kind: 'exact',
     path: '/speech/calls',
     handler: async (req, res) => {
+      if (!requireAuth(req, res)) return
       if (!['GET', 'POST'].includes(req.method)) {
         json(res, 405, { error: { message: '只支持 GET/POST' } })
         return
@@ -570,7 +695,8 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/speech/call/sandbox/close',
-    handler: async (_req, res) => {
+    handler: async (req, res) => {
+      if (!requireAuth(req, res)) return
       const id = state.sandboxSessionId
       state.sandboxSessionId = null
       if (!id) {

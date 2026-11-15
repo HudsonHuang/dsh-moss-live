@@ -3,12 +3,17 @@ import {readFile} from 'node:fs/promises';
 import {appendFileSync,mkdirSync} from 'node:fs';
 import {join as joinPath} from 'node:path';
 import {fileURLToPath} from 'node:url';
-const DBG=fileURLToPath(new URL('../.relay-debug.jsonl',import.meta.url));
-const dbg=(kind,payload)=>{try{appendFileSync(DBG,JSON.stringify({t:new Date().toISOString(),kind,...payload})+'\n')}catch{}};
+// Wrapper change: the debug trail is size-rotated (2MB x 3, lib/rotating-log)
+// and its target can be overridden (DSH_MOSS_RELAY_DEBUG_LOG: a path, or
+// 'off') so test runs write into a temp directory instead of the source tree.
+const DBG_DEFAULT=()=>fileURLToPath(new URL('../.relay-debug.jsonl',import.meta.url));
+const dbg=(kind,payload)=>{appendJsonLine(logTargetFromEnv(process.env.DSH_MOSS_RELAY_DEBUG_LOG,DBG_DEFAULT()),{t:new Date().toISOString(),kind,...payload})};
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 import WebSocket,{WebSocketServer} from 'ws';
 import {createDelegationBridge} from '@mossai/mosslive';
 import {validateRequest,filterEvent} from './public-api.mjs';
+import {appendJsonLine,logTargetFromEnv} from '../../lib/rotating-log.mjs';
+import {LONG_TASK_PROMISE} from '../../lib/copy.mjs';
 const assets=new Set(['js/client-demo.js','js/product-view.js','js/public-session.js','js/speaker.js','js/playback.js','js/mic.js','js/pcm.js','js/capture-worklet.js','product/index.css','product/voice.css','product/client.css','product/orb-renderer.js','product/mosi-logo.png','product/index.html']);
 const browserActions=new Set(['media.mode','mic_state','video.state','video.stream_focus','playback.chunk.completed','playback.completed','playback.stopped','session.update','conversation.item.create','response.create','ping']);
 const loopback=h=>['localhost','127.0.0.1','[::1]'].includes(h);
@@ -181,6 +186,9 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    }
    function stop(){
     if(ended)return;ended=true;clearTimeout(attachTimer);if(keepAlive)clearInterval(keepAlive);
+    for(const pending of pendingAcks.values())clearTimeout(pending.timer);
+    pendingAcks.clear();
+    if(inlineTimer){clearTimeout(inlineTimer);inlineTimer=null;}
     browser.terminate();upstream.terminate();
     // Wrapper change: free the session slot immediately. Waiting for the
     // bridge/executor to settle before clearing `active` rejected every
@@ -235,7 +243,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     if(finished.length)parts.push(`已完成 ${finished.length} 个：`+finished.slice(-3).join('；'));
     return Array.from(parts.join('。')).slice(0,1900).join('');
    }
-   const HOST_TOOL={type:'function',name:'dsh_task',description:'把需要查询、执行或涉及外部世界、实时信息、本机文件与项目的请求交给 DSH 后台执行，返回纯文本结果。For offline files needing precise timestamps, prefer the agent-ear skill.',parameters:{type:'object',properties:{objective:{type:'string',description:'要完成的任务，包含必要的上下文'}},required:['objective']},execution_mode:'async_effect',read_only:false};
+   const HOST_TOOL={type:'function',name:'dsh_task',description:'把需要查询、执行或涉及外部世界、实时信息、本机文件与项目的请求交给 DSH 后台执行，返回纯文本结果。硬性要求：凡是「查/搜/做/订/提醒/找/算」等有明确产出的用户请求，一律调用本工具转交，不要凭记忆直接回答或编造结果；只有闲聊、确认和澄清性追问可以不调用。For offline files needing precise timestamps, prefer the agent-ear skill.',parameters:{type:'object',properties:{objective:{type:'string',description:'要完成的任务，包含必要的上下文'}},required:['objective']},execution_mode:'async_effect',read_only:false};
    const SLOW={};
    const settingsTimeout=()=>110000;
    const recentResults=new Map();
@@ -245,15 +253,127 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    const confirmed=new Set();
    let flushTimer=null;
    const LONG_TASK_MS=Number(process.env.DSH_MOSS_LONG_TASK_MS)||100000;
-   const COMMENTARY='\u5df2\u7ecf\u5b89\u6392\u4e0b\u53bb\u4e86\uff0c\u5230\u70b9\u6211\u628a\u7ed3\u679c\u544a\u8bc9\u4f60\u3002';
+   // Wrapper change: one shared promise copy (lib/copy.mjs) so the relay and
+   // the host fallback never promise two different things for one task.
+   const COMMENTARY=LONG_TASK_PROMISE;
    function sendCommentary(text){
     if(upstream.readyState!==WebSocket.OPEN)return;
     upstream.send(JSON.stringify({action:'session.commentary.append',content:Array.from(String(text)).slice(0,2000).join(''),status:'completed',event_id:'cmt_'+Math.random().toString(36).slice(2)}));
    }
+   /**
+    * Wrapper change: result delivery is a small state machine, not a
+    * best-effort send. Before this, deliverToolResult only fired
+    * conversation.item.create and the speak request (response.create) was
+    * triggered exclusively by MOSS echoing conversation.item.created back —
+    * one lost or delayed upstream frame and the task result was never spoken
+    * (2026-11-11 call logs: tasks finished in 1.6-25s, roughly half of the
+    * results never announced). Now each call_id goes
+    *   sent -> (echo -> speak)
+    *        | (ack timeout -> one retry -> speak on echo)
+    *        | (second ack timeout -> force response.create anyway).
+    *
+    * The result text is recorded by the caller with recordHistory('result')
+    * before delivery, so even the final failure path leaves an audit trail.
+    */
+   const RESULT_ACK_TIMEOUT_MS=(()=>{
+    const value=Number(process.env.DSH_MOSS_RESULT_ACK_TIMEOUT_MS);
+    // Default 4s: longer than a slow echo round-trip, short enough that a
+    // silent user never waits more than ~8s (retry + flush debounce) for a
+    // result that has already landed locally.
+    return Number.isFinite(value)&&value>=100?value:4000;
+   })();
+   const pendingAcks=new Map();
+   /**
+    * Wrapper change (mechanism, not prompt-wish): the front model sometimes
+    * answers a task-shaped request inline instead of delegating to dsh_task.
+    * A turn is tracked from input.transcript.done to its answer; if the answer
+    * is substantial and no tool was called within a short grace window, the
+    * turn is flagged `answered_inline` in the audit trail and the model gets
+    * one silent system reminder (capped), so the behaviour is corrected and at
+    * minimum always recorded. A short grace window tolerates "speak first,
+    * delegate right after".
+    */
+   const INLINE_ANSWER_MIN_CHARS=40;
+   const INLINE_GRACE_MS=(()=>{const v=Number(process.env.DSH_MOSS_INLINE_GRACE_MS);return Number.isFinite(v)&&v>=0?v:2500})();
+   let turnOpen=false,turnSawTool=false,inlineTimer=null,inlineNudges=0;
+   function noteToolCall(){turnSawTool=true;if(inlineTimer){clearTimeout(inlineTimer);inlineTimer=null;}}
+   function maybeFlagInline(text){
+    if(!turnOpen||turnSawTool)return;
+    if(Array.from(String(text||'')).length<INLINE_ANSWER_MIN_CHARS)return;
+    if(inlineTimer)clearTimeout(inlineTimer);
+    inlineTimer=setTimeout(()=>{
+     inlineTimer=null;
+     if(!turnOpen||turnSawTool)return;
+     recordHistory('audit','answered_inline: '+String(text).replace(/\s+/g,' ').slice(0,300));
+     dbg('answered-inline',{chars:Array.from(String(text)).length});
+     nudgeDelegation();
+    },INLINE_GRACE_MS);
+    inlineTimer.unref?.();
+   }
+   function nudgeDelegation(){
+    if(inlineNudges>=3||upstream.readyState!==WebSocket.OPEN)return;
+    inlineNudges++;
+    // Silent system note (no response.create): it steers the next turn without
+    // speaking at the user. Best effort — the audit record above is the
+    // guaranteed half of the mechanism.
+    try{
+     upstream.send(JSON.stringify({action:'conversation.item.create',item:{type:'message',role:'system',content:[{type:'input_text',text:'（系统提醒：需要查询、执行、订票、定时提醒或访问外部信息的用户请求必须调用 dsh_task 交给后台执行，不要凭记忆直接回答；刚才有一轮回答没有转交，之后的此类请求请调用 dsh_task。）'}]}}));
+    }catch{}
+    dbg('delegation-nudge',{count:inlineNudges});
+   }
+   function armAck(id){
+    const pending=pendingAcks.get(id);if(!pending)return;
+    clearTimeout(pending.timer);
+    pending.timer=setTimeout(()=>ackTimeout(id),RESULT_ACK_TIMEOUT_MS);
+    pending.timer.unref?.();
+   }
+   function ackTimeout(id){
+    const pending=pendingAcks.get(id);if(!pending)return;
+    if(pending.attempts<2){
+     // Retry choice: rebuild the item instead of jumping straight to
+     // response.create. If the dropped frame was the create itself (the
+     // likelier failure mode), a bare response.create would ask MOSS to
+     // answer without any tool output at all. Resending is safe in the other
+     // mode too (create landed, echo lost): the item carries a stable
+     // `out_<call_id>` id so an id-honouring MOSS upserts instead of
+     // duplicating, and worst case the model sees the same output twice —
+     // far less harmful than a permanently silent result.
+     pending.attempts++;
+     dbg('result-ack-retry',{callId:id,attempt:pending.attempts});
+     sendToolOutput(id,pending.output);
+     armAck(id);
+     return;
+    }
+    // Final fallback: MOSS never echoed at all. Force the speak request
+    // anyway — an unacknowledged result must never become a silent loss. If
+    // MOSS genuinely did not register the item it may answer without the
+    // tool output, but the result is already recorded in the call history.
+    clearTimeout(pending.timer);
+    pendingAcks.delete(id);
+    dbg('result-ack-forced',{callId:id});
+    confirmed.add(id);
+    flushResponseCreate();
+   }
+   function sendToolOutput(id,output){
+    if(upstream.readyState!==WebSocket.OPEN)return false;
+    upstream.send(JSON.stringify({action:'conversation.item.create',item:{type:'function_call_output',call_id:id,output,id:'out_'+id}}));
+    return true;
+   }
    function deliverToolResult(id,output){
-    if(upstream.readyState!==WebSocket.OPEN)return;
-    upstream.send(JSON.stringify({action:'conversation.item.create',item:{type:'function_call_output',call_id:id,output:String(output??'').slice(0,2000)}}));
+    const text=String(output??'').slice(0,2000);
     taskStatus(id,'returning');
+    const previous=pendingAcks.get(id);
+    if(previous)clearTimeout(previous.timer);
+    const pending={attempts:1,timer:null,output:text};
+    pendingAcks.set(id,pending);
+    if(!sendToolOutput(id,text)){
+     // Nothing can be delivered on a dead socket; the caller already
+     // recorded the result, so this is a logged dead end, not a silent one.
+     pendingAcks.delete(id);
+     dbg('result-delivery-dead',{callId:id});
+     return;
+    }
+    armAck(id);
    }
    function flushResponseCreate(){
     if(flushTimer)clearTimeout(flushTimer);
@@ -267,6 +387,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    }
    const normalize=text=>Array.from(String(text).replace(/\s+/g,'')).join('');
    function handleHostTool(call){
+    noteToolCall();
     if(typeof run!=='function')return;
     const id=call.call_id;
     let args={};try{args=JSON.parse(call.arguments||'{}')}catch{}
@@ -277,7 +398,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     const running=inflight.get(key);
     if(running){running.callIds.add(id);taskStatus(id,'running');return;}
     const cached=recentResults.get(key);
-    if(cached&&cached.at>Date.now()-120000){deliverToolResult(id,cached.output);flushResponseCreate();return;}
+    if(cached&&cached.at>Date.now()-120000){recordHistory('result',cached.output);deliverToolResult(id,cached.output);flushResponseCreate();return;}
     const controller=new AbortController();
     const entry={callIds:new Set([id]),controller,objective,startedAt:Date.now(),status:'running',output:''};
     taskLog.set(key,entry);
@@ -306,6 +427,9 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       return;
      }
      const text=String(raced??'');
+     // Wrapper change: the fast path records the result just like the slow
+     // path does — before this, a result that never got spoken left no trace.
+     recordHistory('result',text);
      recentResults.set(key,{output:text,at:Date.now()});
      entry.status='done';entry.output=text;entry.endedAt=Date.now();
      if(!controller.signal.aborted)for(const callId of ids)deliverToolResult(callId,text);
@@ -323,10 +447,11 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     try{
      if(binary){if(browser.readyState===WebSocket.OPEN)browser.send(bytes,{binary:true});return;}
      const raw=JSON.parse(bytes.toString());
-     if(raw.action==='input.transcript.done')recordHistory('user',raw.data?.text);
-     if(raw.action==='output.transcript.done')recordHistory('assistant',raw.data?.text);
+     if(raw.action==='input.transcript.done'){recordHistory('user',raw.data?.text);turnOpen=true;turnSawTool=false;}
+     if(raw.action==='output.transcript.done'){recordHistory('assistant',raw.data?.text);maybeFlagInline(raw.data?.text);}
      if(raw.action==='session.delegation.created')recordHistory('task',raw.data?.objective);
      if(raw.action==='response.function_call_arguments.done'&&raw.data&&raw.data.name==='dsh_tasks'){
+       noteToolCall();
       const callId=raw.data.call_id;
       deliverToolResult(callId,statusText());
       flushResponseCreate();
@@ -337,8 +462,21 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       return;
      }
      if(raw.action==='conversation.item.created'&&raw.data&&raw.data.item&&raw.data.item.call_id){
-      confirmed.add(raw.data.item.call_id);
-      flushResponseCreate();
+      // Wrapper change: only the echo of our own function_call_output item may
+      // open the speak gate. MOSS can echo the function_call item too (common
+      // for OpenAI-Realtime-style protocols); treating that as the ack fired
+      // response.create before the tool output had even been submitted — the
+      // model would answer without the result, and the real speak request then
+      // competed with a stale one. A late echo after the forced fallback is
+      // likewise ignored (the pending delivery already settled), so a result
+      // is never announced twice.
+      const item=raw.data.item;
+      const pending=item.type==='function_call_output'?pendingAcks.get(item.call_id):null;
+      if(pending){
+       clearTimeout(pending.timer);pendingAcks.delete(item.call_id);
+       confirmed.add(item.call_id);
+       flushResponseCreate();
+      }
      }
      if(raw.action==='response.function_call.cancel_requested'&&raw.data){
       // Wrapper change: cancel is scoped to one call. Aborting every in-flight
@@ -385,7 +523,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
      }
      if(event.action.startsWith('session.delegation.')||event.action.endsWith('.appended'))return;
      if(browser.readyState===WebSocket.OPEN)browser.send(JSON.stringify(event).split(apiKey).join('[redacted]'));
-    }catch(error){dbg('dispatch-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了 MOSS 的一条消息（通话继续）：'+(error&&error.message||error)+'。详情见插件目录 vendor/.relay-debug.jsonl。'});}
+    }catch(error){dbg('dispatch-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了 MOSS 的一条消息（通话继续）：'+(error&&error.message||error)+'。详见插件调试日志（vendor/.relay-debug.jsonl 或 DSH_MOSS_RELAY_DEBUG_LOG）。'});}
    });
    browser.on('message',(bytes,binary)=>{
     try{
@@ -404,7 +542,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       upstream.send(JSON.stringify(event));
      }
      else upstream.send(bytes,{binary:true});
-    }catch(error){dbg('browser-input-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了页面的一条消息（通话继续）：'+(error&&error.message||error)+'。详情见插件目录 vendor/.relay-debug.jsonl。'});}
+    }catch(error){dbg('browser-input-error',{message:String(error&&error.message||error)});notify({code:'RELAY_PROTOCOL',message:'本地中继忽略了页面的一条消息（通话继续）：'+(error&&error.message||error)+'。详见插件调试日志（vendor/.relay-debug.jsonl 或 DSH_MOSS_RELAY_DEBUG_LOG）。'});}
    });
    upstream.on('unexpected-response',(request,response)=>{
     dbg('upstream-http',{statusCode:response.statusCode,where:address.origin+address.pathname});

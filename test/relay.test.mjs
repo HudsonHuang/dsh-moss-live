@@ -7,8 +7,14 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { startMockMoss, connectBrowser, freePort } from '../lib/mock-moss.mjs'
 import { startLocalClient } from '../vendor/runtime/server.mjs'
+
+// P2-1: test runs must not append debug lines into the source tree.
+process.env.DSH_MOSS_RELAY_DEBUG_LOG = join(tmpdir(), `dsh-relay-test-debug-${process.pid}.jsonl`)
+process.env.DSH_MOSS_RUN_DEBUG_LOG = join(tmpdir(), `dsh-relay-test-run-${process.pid}.jsonl`)
 
 const TOKEN = 'a'.repeat(64)
 
