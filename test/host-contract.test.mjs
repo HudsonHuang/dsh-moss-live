@@ -22,6 +22,7 @@ import { dirname, join } from 'node:path'
 import {
   apply,
   buildCallRecordMessage,
+  SESSION_POLICY,
   createTaskRunner,
   localRequestAllowed,
   resolveRelayToken,
@@ -37,7 +38,7 @@ process.env.DSH_MOSS_RUN_DEBUG_LOG = join(tmpdir(), `dsh-host-test-run-${process
 const TASK = { delegationId: 'call_x', objective: '查一下北京今天的天气', purpose: 'task', context: [] }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-function runnerFixture({ subagents, waitImpl, agentsParent = { id: 'parent-agent' }, cwd = '/work', settings = {} } = {}) {
+function runnerFixture({ subagents, waitImpl, promptImpl, agentsParent = { id: 'parent-agent' }, cwd = '/work', settings = {} } = {}) {
   const promptCalls = []
   const debugEntries = []
   const ctx = {
@@ -45,7 +46,7 @@ function runnerFixture({ subagents, waitImpl, agentsParent = { id: 'parent-agent
     agents: { get: () => agentsParent },
     sessions: { get: () => ({ header: { cwd }, seq: 7 }) },
     sessionController: {
-      prompt: async args => { promptCalls.push(args) },
+      prompt: async args => { promptCalls.push(args); if (promptImpl) await promptImpl(args) },
       wait: waitImpl ?? (async () => ({
         reason: 'done',
         output: { records: [{ type: 'event', event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '主会话回答' }] } } } }] },
@@ -58,21 +59,35 @@ function runnerFixture({ subagents, waitImpl, agentsParent = { id: 'parent-agent
   return { run, ctx, state, promptCalls, debugEntries }
 }
 
-test('subagents API drift (no getProvider) degrades to the main session and records why', async () => {
-  const { run, state, promptCalls, debugEntries } = runnerFixture({ subagents: { list: () => [] } })
+test('a voice task goes to the conversation\'s own agent, which decides the depth', async () => {
+  // 2026-12-03: the voice layer used to spawn a subagent first, which forced the
+  // parent's maximum reasoning effort on every task and hid the section history.
+  // The conversation's own agent is now the primary executor: it answers simple
+  // questions itself and chooses a child's effort only when it delegates.
+  let subagentCalls = 0
+  const { run, promptCalls, debugEntries } = runnerFixture({
+    subagents: {
+      getProvider: () => ({ name: 'spawn' }),
+      startActivation: async () => { subagentCalls += 1; return { childId: 'x', result: Promise.resolve({ output: [] }), dispose: async () => {} } },
+      interrupt: () => {},
+    },
+  })
   const result = await run(TASK, { signal: new AbortController().signal })
 
-  assert.equal(result, '主会话回答', '应优雅降级到主会话执行')
-  assert.equal(promptCalls.length, 1, '降级后应在主会话 prompt 一次')
-  assert.match(promptCalls[0].content[0].text, /查一下北京今天的天气/)
-  assert.ok(
-    debugEntries.some(entry => entry.mode === 'fallback' && entry.reason === 'no-provider-or-parent'),
-    '降级原因必须记录：' + JSON.stringify(debugEntries),
-  )
-  assert.equal(state.subagentDisabled, true)
+  assert.equal(result, '主会话回答')
+  assert.equal(promptCalls.length, 1)
+  assert.equal(subagentCalls, 0, '主会话可用时不得绕过它直接拉子代理')
+  assert.ok(debugEntries.some(entry => entry.mode === 'session'), JSON.stringify(debugEntries))
+
+  const prompt = promptCalls[0].content[0].text
+  assert.match(prompt, /查一下北京今天的天气/, 'objective 必须完整进 prompt')
+  assert.match(prompt, /session-1/, '必须把会话 id 交给它，便于委派时让子代理查历史')
+  assert.match(prompt, /思考强度/, '必须提醒它按难度选子代理强度，而不是一律拉满')
+  assert.match(prompt, /session_search/, '必须告诉它有历史可查')
+  assert.match(prompt, /200 字/, '回复要能被直接念出来')
 })
 
-test('a healthy subagents API is called with the documented activation shape', async () => {
+test('when the conversation cannot answer, a subagent gets the documented activation shape', async () => {
   const captured = {}
   const activation = {
     childId: 'child-1',
@@ -80,6 +95,7 @@ test('a healthy subagents API is called with the documented activation shape', a
     dispose: async () => {},
   }
   const { run, debugEntries } = runnerFixture({
+    promptImpl: async () => { throw new Error('session is busy') },
     subagents: {
       getProvider: name => (name === 'spawn' ? { name: 'spawn' } : null),
       startActivation: async spec => { Object.assign(captured, spec); return activation },
@@ -96,24 +112,30 @@ test('a healthy subagents API is called with the documented activation shape', a
   assert.equal(captured.cwd, '/work')
   assert.ok(captured.signal instanceof AbortSignal)
   assert.match(captured.prompt[0].text, /查一下北京今天的天气/, 'objective 必须完整进 prompt')
+  assert.match(captured.prompt[0].text, /session-1/, '子代理没有历史，必须拿到会话 id 去查')
+  assert.ok(debugEntries.some(entry => entry.mode === 'fallback' && entry.reason === 'session-error'))
   assert.ok(debugEntries.some(entry => entry.mode === 'subagent' && entry.provider === 'spawn'))
 })
 
-test('a throwing startActivation (API drift) degrades to the main session and records the error', async () => {
-  const { run, promptCalls, debugEntries } = runnerFixture({
-    subagents: {
-      getProvider: name => (name === 'spawn' ? {} : null),
-      startActivation: async () => { throw new TypeError('ctx.subagents.list is not a function') },
-      interrupt: () => {},
-    },
+test('a subagents API drift only matters on the fallback path and is reported', async () => {
+  const { run, debugEntries } = runnerFixture({
+    promptImpl: async () => { throw new Error('session is busy') },
+    subagents: { list: () => [] },
   })
-  const result = await run(TASK, { signal: new AbortController().signal })
+  await assert.rejects(run(TASK, { signal: new AbortController().signal }), /没有执行通道/)
+  assert.ok(
+    debugEntries.some(entry => entry.mode === 'fallback' && entry.reason === 'no-provider-or-parent'),
+    '降级原因必须记录：' + JSON.stringify(debugEntries),
+  )
+})
 
-  assert.equal(result, '主会话回答')
-  assert.equal(promptCalls.length, 1)
-  const fallback = debugEntries.find(entry => entry.mode === 'fallback' && entry.reason === 'subagent-error')
-  assert.ok(fallback, '子代理报错必须记录：' + JSON.stringify(debugEntries))
-  assert.match(fallback.error, /list is not a function/)
+test('the front model is told it has history, not that it is blind', () => {
+  // 2026-12-03: the voice front model answered "我只能看到咱们这次通话里说过的话"
+  // to a user who had opened the call from a long-running section. The prompt
+  // must forbid that claim and route the question instead.
+  const rules = SESSION_POLICY.instructions
+  assert.match(rules, /不要声称自己看不到历史/)
+  assert.match(rules, /dsh_task/, '过往相关的问题必须转交，而不是自己否认')
 })
 
 test('clientTimeZone follows the host timezone by default and can be pinned', async () => {

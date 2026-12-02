@@ -121,7 +121,7 @@ function resolveCallsDir(settings) {
 }
 
 /** Session policy pushed to MOSS right after attach: the real executor is DSH. */
-const SESSION_POLICY = {
+export const SESSION_POLICY = {
   instructions: [
     '你是 DSH 的语音前端：负责听、把需求问清楚、交给后台执行、然后把结果说给用户。',
     '一、先澄清，再转交。',
@@ -136,6 +136,7 @@ const SESSION_POLICY = {
     '7. 用户问进展时调用 dsh_tasks，用口语汇总。',
     '8. 用户问你是谁或用什么模型：听和说是 MOSS-Live，思考和执行是 DSH 上的 DeepSeek；不要自称「小默」。',
     '9. 判断标准：用户要的是「查/做/订/提醒/找/算」这类有明确产出的结果，一律调 dsh_task 转交；只有闲聊、确认、澄清性追问才直接回答。宁可多转交，不要抢答。',
+    '10. 不要声称自己看不到历史。后台（DSH）记得这个会话过去聊过什么；用户说「之前那个」「上次说的」时，直接调 dsh_task，并在 objective 里保留指代，不要让他重讲一遍。',
   ].join('\n'),
   persona: {
     name: 'DSH 语音助手',
@@ -166,8 +167,12 @@ export function pickSubagentProvider(getProvider, candidates) {
   return ''
 }
 
-/** Turn a delegation task into the prompt the DSH agent receives. */
-function buildPrompt(task) {
+/**
+ * Prompt for the fallback path, where a subagent runs the task directly.
+ * Subagents start without this conversation's history, so they get the session
+ * id and are told to look it up instead of guessing.
+ */
+function buildPrompt(task, sessionId = '') {
   const lines = []
   if (task.purpose === 'reasoning') {
     lines.push('语音通话中，用户希望你先把这个问题想清楚再回答；下面的结果会直接被念出来，请用适合口语朗读的短句作答。')
@@ -178,11 +183,48 @@ function buildPrompt(task) {
   lines.push('任务：' + task.objective)
   lines.push('')
   lines.push('执行方式由你决定：能马上做完就做；需要等、需要定时、需要明天提醒的，用 DSH 自己的调度能力安排，不要空等。')
+  if (sessionId) {
+    lines.push('')
+    lines.push(`当前会话 id：${sessionId}。你没有这次对话的历史；用户提到「之前那个」时，用 session_search 按这个会话去查，不要让他重讲。`)
+  }
 
   const context = Array.isArray(task.context) ? task.context.slice(-4) : []
   if (context.length) {
     lines.push('')
     lines.push('最近对话：')
+    for (const item of context) {
+      const role = item.role === 'user' ? '用户' : item.role === 'assistant' ? '助手' : item.role
+      lines.push(`- ${role}: ${item.content}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Prompt for the primary path: the conversation's own agent handles the task.
+ *
+ * It already knows this section's history, so it can answer simple things
+ * directly and only delegate what needs work — and when it delegates, it picks
+ * the child's reasoning effort itself instead of the harness forcing the
+ * parent's maximum on everything.
+ */
+export function buildDispatchPrompt(task, sessionId = '') {
+  const lines = [
+    '（语音通话转述）用户刚在电话里说了下面这件事，你的回复会被直接念给他听。',
+    '',
+    '任务：' + task.objective,
+    '',
+    '（以下说明用户听不到）',
+    '- 简单问题（闲聊、常识、一两步能答）直接回答，不要拉子代理；需要查证、执行、动文件/网络/本机时才委派。',
+    '- 委派时按难度选子代理的思考强度：简单查询用低强度，复杂分析才用高强度，不要一律拉满。',
+    '- 你知道这个会话的历史：用户提到过去的事，先用上下文回答；需要更早的细节就用 session_search 查。',
+  ]
+  if (sessionId) lines.push(`- 委派子代理时把当前会话 id 告诉它：${sessionId}。子代理没有历史，只能靠这个 id 去查。`)
+  lines.push('- 回复口语化、结论在前、200 字以内；不要 Markdown、代码块或文件路径。')
+
+  const context = Array.isArray(task.context) ? task.context.slice(-4) : []
+  if (context.length) {
+    lines.push('', '最近几句：')
     for (const item of context) {
       const role = item.role === 'user' ? '用户' : item.role === 'assistant' ? '助手' : item.role
       lines.push(`- ${role}: ${item.content}`)
@@ -391,7 +433,7 @@ export function createTaskRunner({ ctx, settings, state, debug = () => {} }) {
       label: 'voice-task',
       delivery: 'caller',
       signal,
-      prompt: [{ type: 'text', text: buildPrompt(task) }],
+      prompt: [{ type: 'text', text: buildPrompt(task, state.boundSessionId) }],
       parent,
       cwd: (session && session.header && session.header.cwd) || undefined,
     })
@@ -411,29 +453,18 @@ export function createTaskRunner({ ctx, settings, state, debug = () => {} }) {
     }
   }
 
-  async function run(task, { signal }) {
+  /**
+   * Primary path: hand the task to the bound conversation's own agent.
+   *
+   * It knows this section's history, so it can answer simple questions itself
+   * and only delegate what needs work — and it chooses the child's reasoning
+   * effort instead of the harness forcing the parent's maximum on everything.
+   */
+  async function runInSession(task, { signal }) {
     const sessionId = state.boundSessionId
-    if (!sessionId) throw new Error('没有绑定 DSH 会话：请从 DSH 对话里的电话按钮进入语音通话')
-    if (!ctx.sessions.get(sessionId)) throw new Error('绑定的 DSH 会话已关闭，请回到对话重新发起通话')
-    signal.throwIfAborted()
-
-    if (!state.subagentDisabled) {
-      try {
-        const viaSubagent = await runInSubagent(task, { signal })
-        if (viaSubagent !== null) {
-          debug({ mode: 'subagent', provider: subagentProvider() })
-          return viaSubagent
-        }
-        state.subagentDisabled = true
-        debug({ mode: 'fallback', reason: 'no-provider-or-parent', candidates: providerCandidates() })
-      } catch (error) {
-        if (signal.aborted) throw error
-        debug({ mode: 'fallback', reason: 'subagent-error', error: String(error && error.message ? error.message : error) })
-      }
-    }
-
     const session = ctx.sessions.get(sessionId)
-    const afterSeq = session ? session.seq : 0
+    if (!session) return null
+    const afterSeq = session.seq
     const requestId = 'speech-' + randomUUID()
 
     const onAbort = () => {
@@ -446,7 +477,7 @@ export function createTaskRunner({ ctx, settings, state, debug = () => {} }) {
         requestId,
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: buildPrompt(task) }],
+        content: [{ type: 'text', text: buildDispatchPrompt(task, sessionId) }],
         clientTimeZone: settings.clientTimeZone || Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, signal)
 
@@ -478,7 +509,45 @@ export function createTaskRunner({ ctx, settings, state, debug = () => {} }) {
     }
   }
 
-  return { run, runInSubagent, subagentProvider, providerCandidates }
+  async function run(task, { signal }) {
+    const sessionId = state.boundSessionId
+    if (!sessionId) throw new Error('没有绑定 DSH 会话：请从 DSH 对话里的电话按钮进入语音通话')
+    if (!ctx.sessions.get(sessionId)) throw new Error('绑定的 DSH 会话已关闭，请回到对话重新发起通话')
+    signal.throwIfAborted()
+
+    try {
+      const viaSession = await runInSession(task, { signal })
+      if (viaSession !== null) {
+        debug({ mode: 'session' })
+        return viaSession
+      }
+      debug({ mode: 'fallback', reason: 'no-session' })
+    } catch (error) {
+      if (signal.aborted) throw error
+      debug({ mode: 'fallback', reason: 'session-error', error: String(error && error.message ? error.message : error) })
+    }
+
+    // Only when the conversation itself cannot answer: a subagent that starts
+    // fresh (no history) and gets the session id to look it up.
+    if (!state.subagentDisabled) {
+      try {
+        const viaSubagent = await runInSubagent(task, { signal })
+        if (viaSubagent !== null) {
+          debug({ mode: 'subagent', provider: subagentProvider() })
+          return viaSubagent
+        }
+        state.subagentDisabled = true
+        debug({ mode: 'fallback', reason: 'no-provider-or-parent', candidates: providerCandidates() })
+      } catch (error) {
+        if (signal.aborted) throw error
+        debug({ mode: 'fallback', reason: 'subagent-error', error: String(error && error.message ? error.message : error) })
+      }
+    }
+
+    throw new Error('语音任务没有执行通道：主会话没有响应，也没有可用的子代理。')
+  }
+
+  return { run, runInSession, runInSubagent, subagentProvider, providerCandidates }
 }
 
 export function apply(ctx, config = {}) {
