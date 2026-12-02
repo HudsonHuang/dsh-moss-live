@@ -2,6 +2,14 @@
 
 ## 0.1.4 — 2026-11-16
 
+- **会写坏用户会话日志，必须升级。** 通话结束时注入的「通话记录已保存」气泡没有
+  `message.id`：DSH 的 `Session.append` 收下它，但读取/恢复时的校验拒绝，并把整条
+  已存会话判为 corrupt。只要有一条这样的日志，`session_search` 的索引观测就整体
+  失败，整个 profile 报「session history storage is unavailable」（2026-12-02 实测
+  影响了 1632ed10 / af3c2d35 / 0bb6e5f7 三个会话）。现在消息带 `randomUUID()` 的
+  id，写入前用 `assertSurfaceMessage` 校验，`test/host-contract.test.mjs` 固定该契约。
+  **0.1.3 及更早版本都有此问题**，升级后可用 `npm run repair-sessions` 检查并修复
+  已被写坏的日志（默认只报告，`--apply` 才改写并留 `.bak`）。
 - **通话记录界面。** 每通电话结束时写两份文件：`YYYYMMDD-HHMMSS.md` 供人读，
   `YYYYMMDD-HHMMSS.json` 供面板读。数据落在 `callsDir`（默认
   `~/.dsh/moss-live/calls`），不再写进插件包目录——发布后的插件目录是
@@ -67,7 +75,7 @@
   （7 项存储行为）、`test/transcript.test.mjs`（8 项）、`test/provider.test.mjs`（5 项），
   加原有错误文案测试与新增 `test/delivery.test.mjs`（8 项交付保证与故障注入）、
   `test/delegate.test.mjs`（4 项委派）、`test/host-contract.test.mjs`（8 项契约/令牌/鉴权/轮转），
-  `npm test` 共 59 项。
+  `npm test` 共 63 项（含子代理契约、日志修复工具）。
 
 ## 0.1.3 — 2026-11-11
 

@@ -184,7 +184,24 @@ does not empty the list.
 | `EADDRINUSE` / port 17861 is busy | Change the plugin's `listen` to `127.0.0.1:17862`; or find the owner with `lsof -nP -iTCP:17861 -sTCP:LISTEN` (macOS/Linux) or `netstat -ano | findstr :17861` (Windows) and stop it. |
 | `PUBLIC_WSS_URL_REQUIRED` | `mossUrl` must be `wss://` (loopback `ws://` only for development), with no credentials, query or hash. |
 | `API_KEY_REQUIRED` | The key is empty or contains a newline; write exactly one line. |
+| 0.1.3 及更早版本升级后 `session_search` 报「session history storage is unavailable」 | 旧版本写坏过会话日志（消息缺 id）。运行 `npm run repair-sessions` 先看报告，确认后加 `--apply` 修复（会留 `.bak`）。详见下方。 |
 | 通话记录是空的 | Records are written when a call ends. Check `callsDir` in the plugin config; the panel's list and `POST /speech/calls` read the same directory. |
+
+## Repairing logs corrupted by 0.1.3
+
+0.1.3 and earlier appended the "call record saved" bubble without a `message.id`.
+DSH accepts that write but rejects the event on restore, so that session is
+reported as corrupt — and one corrupt log makes the profile's session-search
+index fail with "session history storage is unavailable". Upgrading stops new
+damage; this command repairs what is already written:
+
+```bash
+npm run repair-sessions              # report only
+npm run repair-sessions -- --apply   # rewrite, one .bak per changed file
+```
+
+Close DSH before `--apply`. The command only touches message events that lack an
+id; anything else it cannot decode is reported and left alone.
 
 ## Known limits
 

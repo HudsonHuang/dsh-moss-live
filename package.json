@@ -6,7 +6,8 @@
   "scripts": {
     "doctor": "node bin/doctor.mjs",
     "test": "node --test test/*.test.mjs",
-    "selftest": "node bin/selftest.mjs"
+    "selftest": "node bin/selftest.mjs",
+    "repair-sessions": "node bin/repair-sessions.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -17,6 +18,7 @@
   "files": [
     "CHANGELOG.md",
     "bin/doctor.mjs",
+    "bin/repair-sessions.mjs",
     "bin/selftest.mjs",
     "client.js",
     "cordis.patch.yml",
