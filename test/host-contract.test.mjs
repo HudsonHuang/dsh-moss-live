@@ -186,6 +186,10 @@ test('localRequestAllowed: loopback plus token or harness origin, nothing else',
   assert.equal(localRequestAllowed({ socket: { remoteAddress: '::1' }, headers: { 'x-dsh-speech-token': token } }, { token, origins }), true)
   assert.equal(localRequestAllowed({ socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { origin: 'http://127.0.0.1:63881' } }, { token, origins }), true)
   assert.equal(localRequestAllowed({ socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-dsh-speech-token': 'e'.repeat(64), origin: 'http://evil.example' } }, { token, origins }), false, '错 token + 陌生 Origin 必须拒绝')
+  // The desktop shell's custom scheme may vary per build; the relay's WebSocket
+  // side already trusts it, and the panel's history fetch comes from there.
+  assert.equal(localRequestAllowed({ socket: { remoteAddress: '127.0.0.1' }, headers: { origin: 'dsh-app://dsh' } }, { token, origins }), true)
+  assert.equal(localRequestAllowed({ socket: { remoteAddress: '127.0.0.1' }, headers: { origin: 'https://evil.example' } }, { token, origins }), false, '普通网站 Origin 必须拒绝')
 })
 
 test('the calls and sandbox routes reject unauthenticated callers (P2-4)', async () => {

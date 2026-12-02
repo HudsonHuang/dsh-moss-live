@@ -340,6 +340,9 @@ export function localRequestAllowed(req, { token = '', origins = [] } = {}) {
   const expected = Buffer.from(String(token || ''))
   if (given.length && expected.length && given.length === expected.length && timingSafeEqual(given, expected)) return true
   const origin = String(req.headers?.origin || '')
+  // The desktop shell serves the UI from a custom scheme; its exact host can
+  // vary, and the relay's WebSocket side already trusts the whole scheme.
+  if (origin.startsWith('dsh-app://')) return true
   return Boolean(origin) && origins.includes(origin)
 }
 
@@ -566,6 +569,16 @@ export function apply(ctx, config = {}) {
   /** Auth middleware for the routes that expose recordings or sessions. */
   const requireAuth = (req, res) => {
     if (localRequestAllowed(req, { token: relayTokenValue, origins: accessOrigins })) return true
+    // The panel got a 403 with no visible reason; record exactly what the
+    // renderer sent so the origin policy can be fixed from evidence.
+    debugLog(ctx, {
+      mode: 'route-denied',
+      path: String(req.url || ''),
+      origin: String(req.headers?.origin || ''),
+      referer: String(req.headers?.referer || '').slice(0, 120),
+      remote: String(req.socket?.remoteAddress || ''),
+      expected: accessOrigins,
+    })
     json(res, 403, { error: { code: 'FORBIDDEN', message: '需要本地调用凭证：请从 DSH 的语音面板访问，或在请求头 x-dsh-speech-token 带上 .relay-token 的值。' } })
     return false
   }
