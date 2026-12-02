@@ -247,7 +247,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     if(finished.length)parts.push(`已完成 ${finished.length} 个：`+finished.slice(-3).join('；'));
     return Array.from(parts.join('。')).slice(0,1900).join('');
    }
-   const HOST_TOOL={type:'function',name:'dsh_task',description:'把需要查询、执行或涉及外部世界、实时信息、本机文件与项目的请求交给 DSH 后台执行，返回纯文本结果。硬性要求：凡是「查/搜/做/订/提醒/找/算」等有明确产出的用户请求，一律调用本工具转交，不要凭记忆直接回答或编造结果；只有闲聊、确认和澄清性追问可以不调用。For offline files needing precise timestamps, prefer the agent-ear skill.',parameters:{type:'object',properties:{objective:{type:'string',description:'要完成的任务，包含必要的上下文'}},required:['objective']},execution_mode:'async_effect',read_only:false};
+   const HOST_TOOL={type:'function',name:'dsh_task',description:'把需要查询、执行或涉及外部世界、实时信息、本机文件与项目的请求交给 DSH 后台执行，返回纯文本结果。硬性要求：凡是「查/搜/做/订/提醒/找/算」等有明确产出的用户请求，一律调用本工具转交，不要凭记忆直接回答或编造结果；只有闲聊、确认和澄清性追问可以不调用。For offline files needing precise timestamps, prefer the agent-ear skill.',parameters:{type:'object',properties:{objective:{type:'string',description:'要完成的任务，包含必要的上下文'},urgent:{type:'boolean',description:'用户明确要求立刻停止或马上处理时设为 true：会让主 Bot 中断当前任务，先把已排队的需求按顺序发出去'}},required:['objective']},execution_mode:'async_effect',read_only:false};
    const SLOW={};
    const settingsTimeout=()=>110000;
    const recentResults=new Map();
@@ -417,6 +417,8 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     const id=call.call_id;
     let args={};try{args=JSON.parse(call.arguments||'{}')}catch{}
     const objective=typeof args.objective==='string'&&args.objective.trim()?args.objective:String(call.arguments||'');
+    const urgent=args.urgent===true;
+    if(urgent)recordHistory('audit','urgent_task: '+String(objective).replace(/\s+/g,' ').slice(0,200));
     const key=normalize(objective);
     recordHistory('task',objective);
     if(!titles.has(id))titles.set(id,shortTitle(objective));
@@ -431,7 +433,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     inflight.set(key,entry);
     taskStatus(id,'running');
     const work=Promise.resolve()
-     .then(()=>run({delegationId:id,objective,purpose:'task',context:[],timeoutMs:settingsTimeout()},{signal:controller.signal,reportProgress:()=>false}))
+     .then(()=>run({delegationId:id,objective,purpose:'task',urgent,context:[],timeoutMs:settingsTimeout()},{signal:controller.signal,reportProgress:()=>false}))
      .catch(error=>'任务执行失败：'+((error&&error.message)||error));
     // Wrapper change: clear the race timer once the task settles. Leaving it
     // behind kept one 100-second handle per task alive for the whole call.

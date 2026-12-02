@@ -374,3 +374,25 @@ test('a tool result is not spoken while the assistant is still talking', async (
     await moss.close()
   }
 })
+
+test('an urgent dsh_task is handed to the executor as urgent', async () => {
+  const moss = await startMockMoss()
+  const tasks = []
+  const relay = await startRelay(moss, async task => { tasks.push(task); return '好的' })
+  const browser = await connectBrowser(relay.url)
+  try {
+    await attached(browser, moss)
+    moss.callTool({ callId: 'call_urgent', objective: '立刻发布 0.1.5', extra: { urgent: true } })
+    await moss.waitFor(() => tasks.length > 0, { label: 'urgent task dispatch' })
+    assert.equal(tasks[0].urgent, true, 'urgent 必须原样传给执行器')
+    assert.match(tasks[0].objective, /立刻发布/)
+
+    moss.callTool({ callId: 'call_normal', objective: '查一下天气' })
+    await moss.waitFor(() => tasks.length > 1, { label: 'normal task dispatch' })
+    assert.equal(tasks[1].urgent, false, '普通请求不能被当成紧急')
+  } finally {
+    await browser.close()
+    await relay.close()
+    await moss.close()
+  }
+})

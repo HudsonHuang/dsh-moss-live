@@ -136,6 +136,7 @@ export const SESSION_POLICY = {
     '7. 用户问进展时调用 dsh_tasks，用口语汇总。',
     '8. 用户问你是谁或用什么模型：听和说是 MOSS-Live，思考和执行是 DSH 上的 DeepSeek；不要自称「小默」。',
     '9. 判断标准：用户要的是「查/做/订/提醒/找/算」这类有明确产出的结果，一律调 dsh_task 转交；只有闲聊、确认、澄清性追问才直接回答。宁可多转交，不要抢答。',
+    '11. 用户说「停下」「别弄了」「马上」「立刻」「现在就」时，把这条请求调 dsh_task 转交，并在参数里设 urgent=true：后台会中断当前这一轮，让排队的请求和这条紧急指令按顺序立刻执行。urgent 只表示「现在就要送到」，动作内容照原话放 objective。',
     '10. 不要声称自己看不到历史。后台（DSH）记得这个会话过去聊过什么；用户说「之前那个」「上次说的」时，直接调 dsh_task，并在 objective 里保留指代，不要让他重讲一遍。',
   ].join('\n'),
   persona: {
@@ -216,6 +217,7 @@ export function buildDispatchPrompt(task, sessionId = '') {
     '',
     '（以下说明用户听不到）',
     '- 简单问题（闲聊、常识、一两步能答）直接回答，不要拉子代理；需要查证、执行、动文件/网络/本机时才委派。',
+    '- 用户要求「立刻/马上/现在就」做某件事时，把它当成紧急指令：先做完手头最小的一步，再立刻执行它，不要排在别的活儿后面。',
     '- 委派时按难度选子代理的思考强度：简单查询用低强度，复杂分析才用高强度，不要一律拉满。',
     '- 你知道这个会话的历史：用户提到过去的事，先用上下文回答；需要更早的细节就用 session_search 查。',
   ]
@@ -469,6 +471,18 @@ export function createTaskRunner({ ctx, settings, state, debug = () => {} }) {
     if (!session) return null
     const afterSeq = session.seq
     const requestId = 'speech-' + randomUUID()
+
+    // Urgent instruction: stop the turn that is running now, keep the inbox
+    // (the queued requests still run, in order), then deliver this one right
+    // behind them. `cancel` is documented to retain pending inbox work.
+    if (task.urgent) {
+      try {
+        ctx.sessionController.cancel({ sessionId })
+        debug({ mode: 'urgent-cancel', objective: String(task.objective).slice(0, 60) })
+      } catch (error) {
+        debug({ mode: 'urgent-cancel-failed', error: String(error && error.message ? error.message : error) })
+      }
+    }
 
     const onAbort = () => {
       try { ctx.sessionController.cancel({ sessionId }) } catch { /* session already gone */ }

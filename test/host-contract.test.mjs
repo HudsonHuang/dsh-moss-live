@@ -40,12 +40,14 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 function runnerFixture({ subagents, waitImpl, promptImpl, agentsParent = { id: 'parent-agent' }, cwd = '/work', settings = {} } = {}) {
   const promptCalls = []
+  const cancelCalls = []
   const debugEntries = []
   const ctx = {
     subagents,
     agents: { get: () => agentsParent },
     sessions: { get: () => ({ header: { cwd }, seq: 7 }) },
     sessionController: {
+      cancel: args => { cancelCalls.push(args) },
       prompt: async args => { promptCalls.push(args); if (promptImpl) await promptImpl(args) },
       wait: waitImpl ?? (async () => ({
         reason: 'done',
@@ -56,7 +58,7 @@ function runnerFixture({ subagents, waitImpl, promptImpl, agentsParent = { id: '
   const merged = { sessionTimeoutMs: 1000, lateResultMaxMs: 0, ...settings }
   const state = { boundSessionId: 'session-1', subagentDisabled: false }
   const { run } = createTaskRunner({ ctx, settings: merged, state, debug: entry => debugEntries.push(entry) })
-  return { run, ctx, state, promptCalls, debugEntries }
+  return { run, ctx, state, promptCalls, cancelCalls, debugEntries }
 }
 
 test('a voice task goes to the conversation\'s own agent, which decides the depth', async () => {
@@ -85,6 +87,25 @@ test('a voice task goes to the conversation\'s own agent, which decides the dept
   assert.match(prompt, /思考强度/, '必须提醒它按难度选子代理强度，而不是一律拉满')
   assert.match(prompt, /session_search/, '必须告诉它有历史可查')
   assert.match(prompt, /200 字/, '回复要能被直接念出来')
+})
+
+test('an urgent instruction cancels the running turn but keeps the queue', async () => {
+  // "立刻发布" / "马上停" must not wait behind the current turn: cancel stops
+  // the running turn, the documented semantics keep queued inbox work, and this
+  // instruction is then delivered right behind that queue.
+  const { run, cancelCalls, promptCalls, debugEntries } = runnerFixture({})
+  await run({ ...TASK, urgent: true }, { signal: new AbortController().signal })
+
+  assert.equal(cancelCalls.length, 1, '紧急指令必须先中断当前这一轮')
+  assert.equal(cancelCalls[0].sessionId, 'session-1')
+  assert.equal(promptCalls.length, 1, '中断之后仍然要把这条指令送进去')
+  assert.ok(debugEntries.some(entry => entry.mode === 'urgent-cancel'), JSON.stringify(debugEntries))
+})
+
+test('a normal instruction is queued without cancelling anything', async () => {
+  const { run, cancelCalls } = runnerFixture({})
+  await run(TASK, { signal: new AbortController().signal })
+  assert.equal(cancelCalls.length, 0, '普通请求不能打断正在跑的任务')
 })
 
 test('when the conversation cannot answer, a subagent gets the documented activation shape', async () => {
