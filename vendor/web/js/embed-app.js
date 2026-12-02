@@ -7,6 +7,7 @@
  */
 import { PublicSession } from './public-session.js'
 import { createTranscriptView } from './transcript-view.js'
+import { createBargeInDetector } from './barge-in.js'
 import { Speaker } from './speaker.js'
 import { Microphone } from './mic.js'
 
@@ -38,6 +39,9 @@ let muted = false
 let live = false
 let ending = false
 let fatal = ''
+let speakingRun = null
+let speakingSince = 0
+const barge = createBargeInDetector({ threshold: 0.18, frames: 6 })
 let reconnecting = false
 let attachedResolve = null
 let notices = 0
@@ -205,11 +209,30 @@ async function reconnect() {
 }
 
 
+function stopForUserSpeech() {
+  const run = speakingRun
+  speakingRun = null
+  barge.reset()
+  if (!run) return
+  // Same event path the server uses, so local playback, the playback ledger
+  // and the playback.stopped receipt all stay consistent.
+  session?.text?.({ action: 'response.audio.stop', data: { run_id: run.runId, turn_id: run.turnId, reason: 'local_barge_in' } })
+  if (live) setState('live', '在听')
+  hint.textContent = '你开口我就停。'
+}
+
 async function openMic() {
   if (mic) return
   const opened = await Microphone.open({
     ctx,
-    onLevel: level => scaleDot(level),
+    onLevel: level => {
+      scaleDot(level)
+      // The user speaking wins over the sentence being read: stop locally
+      // instead of waiting for the server's interruption event.
+      if (!speakingRun || muted) { barge.reset(); return }
+      if (Date.now() - speakingSince < 250) { barge.reset(); return }
+      if (barge.push(level)) stopForUserSpeech()
+    },
     onFrame: frame => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return
       const pcm = new Uint8Array(frame)
@@ -262,10 +285,16 @@ function handle(message) {
       setState('connecting', '在想…')
       break
     case 'response.audio.started':
+      speakingRun = { runId: d.run_id, turnId: d.turn_id }
+      speakingSince = Date.now()
+      barge.reset()
       setState('speaking', '我在说')
       break
+    case 'response.audio.stop':
     case 'response.ended':
     case 'response.interrupted':
+      speakingRun = null
+      barge.reset()
       if (live) setState('live', '在听')
       break
     case 'error': {
