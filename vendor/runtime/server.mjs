@@ -203,7 +203,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     });
    }
    // UI notifications stay on the local connection and contain no executor output.
-   const tasks=new Map(),receipts=new Map(),titles=new Map();
+   const tasks=new Map(),receipts=new Map(),titles=new Map(),delegationIds=new Set();
    function taskStatus(id,status){
     if(!id||ended)return;
     const previous=tasks.get(id);
@@ -528,6 +528,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
       bridge.handle(raw);
       if(raw.action==='session.delegation.created'&&typeof raw.data?.delegation?.id==='string'){
        const id=raw.data.delegation.id;
+       delegationIds.add(id);
        if(!titles.has(id))titles.set(id,shortTitle(raw.data.objective));
        taskStatus(id,'queued');
       }
