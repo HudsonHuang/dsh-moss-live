@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   apply,
+  buildCallRecordMessage,
   createTaskRunner,
   localRequestAllowed,
   resolveRelayToken,
@@ -268,4 +269,17 @@ test('relay debug lines go to the env target, never into the source tree', async
   const logged = readFileSync(target, 'utf8')
   assert.match(logged, /ws-upgrade|browser-input-error|relay-notice/, '调试行应落在 env 指定的临时文件')
   assert.equal(snapshot(), before, '源码树里的 vendor/.relay-debug.jsonl 不得被测试改动')
+})
+
+test('the saved-call bubble is a DSH-valid user message, id included', () => {
+  // 2026-12-02: writeCallRecord appended a user/message without a message id.
+  // Session.append accepted it, the reader rejected it as corrupt, and one
+  // corrupt log killed session_search for the whole profile. Pin the shape.
+  const message = buildCallRecordMessage('/Users/juju/.dsh/moss-live/calls/20261202-234500.md')
+  assert.match(message.id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, '合成消息必须带消息 id')
+  assert.equal(message.role, 'user')
+  assert.equal(message.source.kind, 'user')
+  assert.equal(message.content[0].type, 'text')
+  assert.match(message.content[0].text, /20261202-234500\.md/)
+  assert.notEqual(buildCallRecordMessage('a.md').id, message.id, '两条记录不能共用同一个消息 id')
 })

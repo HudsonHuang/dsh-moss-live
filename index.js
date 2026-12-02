@@ -301,6 +301,36 @@ export function localRequestAllowed(req, { token = '', origins = [] } = {}) {
   return Boolean(origin) && origins.includes(origin)
 }
 
+/**
+ * Pin the surface-message contract this bundle relies on.
+ *
+ * DSH accepts a `user/message` whose message carries no `id`, but the very same
+ * package rejects that event when a reader restores the log ("lacks an
+ * identified message") and reports the whole stored session as corrupt. One
+ * corrupt log then aborts the session-search index observation, so every
+ * `session_search` call in the profile fails with "session history storage is
+ * unavailable" (2026-12-02, sessions 1632ed10 / af3c2d35 / 0bb6e5f7). Validate
+ * here, at the write site, instead of discovering it on read.
+ */
+function assertSurfaceMessage(message, subject = 'speech-agent surface message') {
+  const fail = reason => { throw new Error(`${subject} ${reason}`) }
+  if (typeof message?.id !== 'string' || message.id === '') fail('needs a non-empty string id')
+  if (typeof message.role !== 'string' || message.role === '') fail('needs a role')
+  if (typeof message.source?.kind !== 'string' || message.source.kind === '') fail('needs a source kind')
+  if (!Array.isArray(message.content)) fail('needs a content array')
+  return message
+}
+
+/** The synthetic user bubble that reports where a finished call was saved. */
+export function buildCallRecordMessage(file) {
+  return assertSurfaceMessage({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: `📞 通话记录已保存：${file}` }],
+    source: { kind: 'user' },
+  })
+}
+
 function debugLog(ctx, entry) {
   // Wrapper change: size-rotated (2MB x 3) and redirectable
   // (DSH_MOSS_RUN_DEBUG_LOG: a path, or 'off') so tests never write the tree.
@@ -488,15 +518,7 @@ export function apply(ctx, config = {}) {
       if (!saved) return
       const session = sessionId ? ctx.sessions.get(sessionId) : undefined
       if (session) {
-        session.append(
-          'user/message',
-          {
-            role: 'user',
-            content: [{ type: 'text', text: `📞 通话记录已保存：${saved.file}` }],
-            source: { kind: 'user' },
-          },
-          { surfaceOp: 'append' },
-        )
+        session.append('user/message', buildCallRecordMessage(saved.file), { surfaceOp: 'append' })
       }
     } catch (error) {
       debugLog(ctx, { mode: 'call-record-failed', error: String(error && error.message ? error.message : error) })
