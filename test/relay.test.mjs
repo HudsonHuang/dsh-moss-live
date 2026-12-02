@@ -340,3 +340,37 @@ test('the anti-inline nudge is a session.update, never an invalid item', async (
     await moss.close()
   }
 })
+
+test('a tool result is not spoken while the assistant is still talking', async () => {
+  // 2026-12-03: the result lands while the front model is saying "我看看", so
+  // response.create restarted playback right after the user interrupted it —
+  // which felt exactly like barge-in not working.
+  const moss = await startMockMoss()
+  const relay = await startRelay(moss, async () => '结果正文')
+  const browser = await connectBrowser(relay.url)
+  try {
+    await attached(browser, moss)
+    moss.callTool({ callId: 'call_speaking', objective: '查点东西' })
+
+    // MOSS echoes the tool output, then keeps talking (the acknowledgement).
+    moss.send({ action: 'response.audio.started', data: { run_id: 'run_speak', turn_id: 'turn_speak' } })
+    await new Promise(resolve => setTimeout(resolve, 900))
+    assert.equal(
+      moss.framesOf('response.create').filter(frame => frame.response?.call_ids?.includes('call_speaking')).length,
+      0,
+      '助手还在说话时不得触发新的朗读',
+    )
+
+    // It stops (user interrupted or finished): now the result may be spoken.
+    moss.send({ action: 'response.audio.stop', data: { run_id: 'run_speak', turn_id: 'turn_speak', reason: 'barge_in' } })
+    const create = await moss.waitFor(
+      () => moss.framesOf('response.create').find(frame => frame.response?.call_ids?.includes('call_speaking')),
+      { label: 'deferred response.create', timeoutMs: 5000 },
+    )
+    assert.deepEqual(create.response.call_ids, ['call_speaking'])
+  } finally {
+    await browser.close()
+    await relay.close()
+    await moss.close()
+  }
+})

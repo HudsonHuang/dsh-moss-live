@@ -382,15 +382,33 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     }
     armAck(id);
    }
+   let flushDeferStart=0;
+   const FLUSH_MAX_DEFER_MS=10000;
    function flushResponseCreate(){
     if(flushTimer)clearTimeout(flushTimer);
-    flushTimer=setTimeout(()=>{
+    const fire=()=>{
      flushTimer=null;
      if(!confirmed.size||upstream.readyState!==WebSocket.OPEN)return;
+     // Wrapper change: never ask for a new response while MOSS is still
+     // speaking. The tool result often lands while the front model is saying
+     // "我看看", so response.create restarted playback right after the user
+     // interrupted it — indistinguishable from barge-in being ignored
+     // (2026-12-03). Wait for the turn to end, with a bounded wait.
+     if(speaking){
+      if(!flushDeferStart)flushDeferStart=Date.now();
+      if(Date.now()-flushDeferStart<FLUSH_MAX_DEFER_MS){
+       dbg('response-create-deferred',{ids:[...confirmed],waiting:Date.now()-flushDeferStart});
+       flushTimer=setTimeout(fire,250);
+       return;
+      }
+     }
+     flushDeferStart=0;
      const ids=[...confirmed];confirmed.clear();
+     dbg('response-create',{ids,speaking});
      upstream.send(JSON.stringify({action:'response.create',response:{call_ids:ids}}));
      for(const id of ids)taskStatus(id,'completed');
-    },400);
+    };
+    flushTimer=setTimeout(fire,400);
    }
    const normalize=text=>Array.from(String(text).replace(/\s+/g,'')).join('');
    function handleHostTool(call){
