@@ -49,6 +49,23 @@ test('upstream auth failures are distinguishable from network failures', () => {
   assert.equal(describeUpstreamFailure({ closeCode: 1006 }).code, 'MOSS_UNREACHABLE')
 })
 
+test('a 402 is a billing problem, not a network one', () => {
+  // MOSS documents 402 as billing_error / insufficient_credits. Before this,
+  // the panel told the user to "检查 mossUrl 与网络", which sent them chasing
+  // a network fault while their account had no credits left.
+  const billing = describeUpstreamFailure({ statusCode: 402 })
+  assert.equal(billing.code, 'MOSS_INSUFFICIENT_CREDITS')
+  assert.match(billing.message, /余额|额度/)
+  assert.match(billing.message, /充值|platform\.moss\.cn/)
+  assert.doesNotMatch(billing.message, /检查 mossUrl 与网络/)
+})
+
+test('a 429 is rate limiting, not a broken configuration', () => {
+  const limited = describeUpstreamFailure({ statusCode: 429 })
+  assert.equal(limited.code, 'MOSS_RATE_LIMITED')
+  assert.match(limited.message, /限流|稍|几十秒/)
+})
+
 test('the installed checkout can resolve the relay dependencies', () => {
   assert.equal(missingRuntimeDependency(), '')
 })

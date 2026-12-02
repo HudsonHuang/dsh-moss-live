@@ -159,6 +159,12 @@ function httpFailure(statusCode) {
   if (statusCode === 401 || statusCode === 403) {
     return { status: 'fail', detail: `HTTP ${statusCode}：MOSS 拒绝了这个 key`, fix: '更新插件配置 apiKey、环境变量 MOSS_API_KEY 或插件目录 .moss-api-key' }
   }
+  if (statusCode === 402) {
+    return { status: 'fail', detail: 'HTTP 402：MOSS 账户余额或额度不足（billing_error / insufficient_credits）', fix: '去 platform.moss.cn 控制台充值，或换用有额度的 key；这与网络、mossUrl 无关' }
+  }
+  if (statusCode === 429) {
+    return { status: 'fail', detail: 'HTTP 429：MOSS 限流', fix: '等几十秒重试；持续出现就降低并发，或联系 MOSS' }
+  }
   if (statusCode === 404) {
     return { status: 'fail', detail: `HTTP ${statusCode}：握手路径不存在`, fix: '检查 mossUrl（默认 wss://api.mosi.cn/v1/realtime）' }
   }
@@ -351,7 +357,7 @@ async function main() {
   if (failed) console.log(`结果：${failed} 项失败，${passed} 项通过。按上面的“修”处理后重跑 npm run doctor。`)
   else console.log(`结果：已执行的 ${passed} 项检查通过。`)
   if (skipped.length) console.log(`未执行：${skipped.map(check => check.name).join('、')}。`)
-  const uncovered = ['真实音频收发', '麦克风权限', 'DSH 真实子代理执行', '桌面壳 iframe 麦克风注入', 'MOSS 计费/额度']
+  const uncovered = ['真实音频收发', '麦克风权限', 'DSH 真实子代理执行', '桌面壳 iframe 麦克风注入', '具体计费明细（只能从 402 判断余额不足）']
   if (skipped.some(check => check.name === 'MOSS 握手')) uncovered.unshift('MOSS key 是否有效、MOSS 是否可达')
   console.log(`未覆盖：${uncovered.join('、')}。`)
   if (options.offline) console.log('注意：--offline 跳过了握手，本次不验证 key 是否有效、MOSS 是否可达。')

@@ -26,6 +26,10 @@ export function describeUpstreamFailure({statusCode=0,errorCode='',closeCode=0,r
  const where=(()=>{try{const u=new URL(url);return u.origin+u.pathname}catch{return 'api.mosi.cn'}})();
  const next='运行 npm run doctor 可复检 key、网络和配置。';
  if(statusCode===401||statusCode===403)return {code:'MOSS_AUTH_FAILED',message:`MOSS 拒绝了这个 API key（HTTP ${statusCode}）：更新插件配置 apiKey、环境变量 MOSS_API_KEY 或插件目录 .moss-api-key 后重新开始通话。${next}`};
+ // 402 is MOSS's billing_error / insufficient_credits, not a network fault:
+ // telling the user to check mossUrl here sends them down the wrong path.
+ if(statusCode===402)return {code:'MOSS_INSUFFICIENT_CREDITS',message:`MOSS 账户余额或额度不足（HTTP 402 billing_error）：去 platform.moss.cn 控制台充值，或换一把有额度的 key 后重新开始通话。这不是网络或 mossUrl 的问题。`};
+ if(statusCode===429)return {code:'MOSS_RATE_LIMITED',message:`MOSS 限流（HTTP 429）：等几十秒再试；持续出现就降低同时通话数。`};
  if(statusCode===404)return {code:'MOSS_URL_NOT_FOUND',message:`MOSS 握手地址返回 404（${where}）：检查插件配置 mossUrl。${next}`};
  if(statusCode>=500)return {code:'MOSS_UNAVAILABLE',message:`MOSS 服务端在握手时返回 HTTP ${statusCode}（${where}）：稍后重试，或检查 mossUrl。${next}`};
  if(statusCode)return {code:`MOSS_HTTP_${statusCode}`,message:`MOSS 握手返回 HTTP ${statusCode}（${where}）：检查 mossUrl 与网络。${next}`};

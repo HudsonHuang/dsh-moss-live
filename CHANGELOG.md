@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5 — 2026-12-03
+
+- **402 不再误诊成网络问题。** MOSS 的 402 是 `billing_error` / `insufficient_credits`
+  （余额或额度不足）。之前面板和 doctor 都提示「检查 mossUrl 与网络」，把用户引到
+  排查网络上。现在单独分类：面板给 `MOSS_INSUFFICIENT_CREDITS` 并指向
+  platform.moss.cn 充值/换 key；429 也单独标成限流。新增两条回归测试，其中一条
+  用本地假注册表返回 402，端到端跑到 `npm run doctor`。
+
 ## 0.1.4 — 2026-11-16
 
 - **会写坏用户会话日志，必须升级。** 通话结束时注入的「通话记录已保存」气泡没有
