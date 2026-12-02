@@ -543,7 +543,11 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
      if(!binary){
       const event=validateRequest(JSON.parse(bytes.toString()));
       if(!browserActions.has(event.action))throw Error('EVENT_NOT_ALLOWED');
-      if(event.action==='session.update'&&event.session&&Array.isArray(event.session.tools)&&typeof run==='function'){
+      // Did the page acknowledge an interruption? Pairs with bargein-trace:
+     // response.audio.stop without playback.stopped means the page never
+     // stopped its local playback.
+     if(event.action==='playback.stopped')dbg('playback-stopped',{runId:event.run_id});
+     if(event.action==='session.update'&&event.session&&Array.isArray(event.session.tools)&&typeof run==='function'){
        // Wrapper change: the relay owns the function tools. A page-supplied
        // tool the relay does not implement would be called by MOSS and never
        // answered, leaving the call waiting until timeout, so it is dropped.

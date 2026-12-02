@@ -2,6 +2,12 @@
 
 ## 0.1.5 — 2026-12-03
 
+- **打断时一定停播。** 日志证实 MOSS 每次都正确打断（`input.speech.started` 同秒
+  `response.audio.stop` + `response.interrupted`），但页面原来只在收到 `audio.stop`
+  时停本地播放；中断事件单独到达时播放不停，听起来就是「打断没用」。现在
+  `response.interrupted` 也会立刻停掉该 run 的音频并回报 `playback.stopped`。
+  中继同时记录页面回执（`playback-stopped`），下一步能区分停播与重启。
+
 - **修掉面板里那条 `invalid_public_request`。** 防抢答的纠偏器发的是
   `conversation.item.create` + `type:"message"`，而 MOSS 只接受
   `function_call_output`，所以每纠正一次就报一次错。现在改成 `session.update`

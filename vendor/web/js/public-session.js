@@ -29,6 +29,16 @@ export class PublicSession {
       case 'response.audio.done':
         if (!this.stopped.has(d.run_id)) this.messages(this.ledger.onFinished(d.run_id, d.turn_id));
         break;
+      case 'response.interrupted':
+        // Wrapper change: MOSS may report an interruption without a matching
+        // response.audio.stop. Stop that run's scheduled audio anyway, or the
+        // user hears the assistant talk over them (2026-12-03).
+        if (d.run_id) {
+          this.stopped.add(d.run_id);
+          this.speaker?.stopScope(d.run_id);
+          this.messages(this.ledger.onStop(d.run_id, d.turn_id, d.reason || 'interrupted').messages);
+        }
+        break;
       case 'response.audio.stop':
         this.stopped.add(d.run_id);
         this.speaker?.stopScope(d.run_id);
