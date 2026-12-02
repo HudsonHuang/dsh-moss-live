@@ -14,6 +14,30 @@
 const OPEN = 'open'
 const DONE = 'done'
 
+/**
+ * One spoken utterance, however many VAD segments MOSS splits it into.
+ *
+ * MOSS end-points speech on its own side (the client only streams PCM) and can
+ * emit several `input.transcript.done` frames for one sentence with a pause
+ * between clauses. Rendering each frame as its own message turns one request
+ * into five bubbles; this buffer appends segments until the assistant answers.
+ */
+export function createUserUtterance() {
+  let text = ''
+  const join = (a, b) => [a, String(b ?? '').trim()].filter(Boolean).join('\n')
+  return {
+    /** @returns {{text: string, partial: boolean} | null} */
+    accept(frame) {
+      if (!frame) return null
+      if (frame.role !== 'user') { text = ''; return null }
+      if (frame.partial) return { text: join(text, frame.text), partial: true }
+      text = join(text, frame.text)
+      return { text, partial: false }
+    },
+    reset() { text = '' },
+  }
+}
+
 export function createTranscriptState() {
   // Key -> { role, phase }. Rendering ownership stays with the page; this only
   // decides what text is allowed to reach it.

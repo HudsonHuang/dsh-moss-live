@@ -6,7 +6,7 @@
  * a VAD dot, the two-sided transcript, task chips and two buttons.
  */
 import { PublicSession } from './public-session.js'
-import { createTranscriptState } from './transcript-state.js'
+import { createTranscriptState, createUserUtterance } from './transcript-state.js'
 import { Speaker } from './speaker.js'
 import { Microphone } from './mic.js'
 
@@ -46,7 +46,9 @@ let notices = 0
 let transportGen = 0
 
 const transcript = createTranscriptState()
+const utterance = createUserUtterance()
 const bubblesByKey = new Map()
+let userBubble = null
 const tasks = new Map()
 const MAX_BUBBLES = 200
 
@@ -60,7 +62,24 @@ function scaleDot(level) {
   dot.style.boxShadow = `0 0 0 ${Math.round(Math.min(1, level) * 8)}px rgba(47,109,246,.16)`
 }
 
-function renderTranscript({ key, role, text, partial }) {
+function renderTranscript(frame) {
+  // MOSS may split one sentence into several segments around pauses. Keep them
+  // in a single bubble until the assistant answers (see createUserUtterance).
+  const merged = utterance.accept(frame)
+  if (merged) {
+    if (!userBubble) {
+      userBubble = document.createElement('div')
+      userBubble.className = 'msg user'
+      logEl.appendChild(userBubble)
+    }
+    userBubble.textContent = merged.text || '…'
+    userBubble.classList.toggle('partial', merged.partial)
+    emptyEl.hidden = true
+    logEl.scrollTop = logEl.scrollHeight
+    return
+  }
+
+  const { key, role, text, partial } = frame
   let el = bubblesByKey.get(key)
   if (!el) {
     el = document.createElement('div')
@@ -81,7 +100,9 @@ function renderTranscript({ key, role, text, partial }) {
 
 function clearTranscript() {
   transcript.reset()
+  utterance.reset()
   bubblesByKey.clear()
+  userBubble = null
   logEl.replaceChildren()
   emptyEl.hidden = false
 }

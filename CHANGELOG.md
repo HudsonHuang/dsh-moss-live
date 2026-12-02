@@ -2,6 +2,12 @@
 
 ## 0.1.5 — 2026-12-03
 
+- **一句话不再被拆成五个气泡。** MOSS 的 VAD 在服务端断句（客户端只推 PCM，
+  文档里 `session.update` 也只有 persona/instructions/tools，没有可调的静音阈值），
+  一次停顿就会多发一条 `input.transcript.done`。面板原来把每段都渲染成独立消息，
+  现在连续的用户片段会合并成一条，直到助手开口才另起——这是 0.1.4 引入的回归
+  （早期版本本来有 5 秒合并窗口，重写转写状态时丢了）。
+
 - **402 不再误诊成网络问题。** MOSS 的 402 是 `billing_error` / `insufficient_credits`
   （余额或额度不足）。之前面板和 doctor 都提示「检查 mossUrl 与网络」，把用户引到
   排查网络上。现在单独分类：面板给 `MOSS_INSUFFICIENT_CREDITS` 并指向
