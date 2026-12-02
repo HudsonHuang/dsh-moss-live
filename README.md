@@ -203,6 +203,20 @@ npm run repair-sessions -- --apply   # rewrite, one .bak per changed file
 Close DSH before `--apply`. The command only touches message events that lack an
 id; anything else it cannot decode is reported and left alone.
 
+## Interrupting and urgent instructions
+
+Speaking over the assistant stops the voice, with three layers: the local level
+detector stops playback as soon as you talk (~120 ms of sustained speech), the
+page also honours `response.interrupted` on its own, and a task result is never
+requested while the assistant is still talking. The person speaking wins over
+the sentence being read.
+
+When you explicitly ask for something *now* ("立刻发布", "马上停"), the front
+model marks the forwarded task urgent. The main agent's current turn is
+cancelled (queued requests are kept, by contract), so the already-queued work
+runs in order and this instruction is delivered right behind it, verbatim — not
+as a special stop command.
+
 ## Known limits
 
 - **Doctor is not an audio test.** It walks the whole non-audio bridge and one real
