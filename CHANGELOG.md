@@ -7,6 +7,12 @@
   一次停顿就会多发一条 `input.transcript.done`。面板原来把每段都渲染成独立消息，
   现在连续的用户片段会合并成一条，直到助手开口才另起——这是 0.1.4 引入的回归
   （早期版本本来有 5 秒合并窗口，重写转写状态时丢了）。
+  **换轮信号是助手的 response 生命周期（`response.audio.started` / `response.ended`），
+  不是它的转写**：转写可能比用户下一句还晚到，用转写做边界会把新一轮拼进旧气泡
+  （2026-12-03 实机：用户说→助手答→用户再说，变成一整条）。
+  页面渲染抽成 `vendor/web/js/transcript-view.js`，用注入的假 DOM 做无头测试；
+  新增 `test/transcript-view.test.mjs`（7 项，含这条三轮场景），并加
+  `.github/workflows/test.yml`，push/PR 自动跑 `npm test`。
 
 - **402 不再误诊成网络问题。** MOSS 的 402 是 `billing_error` / `insufficient_credits`
   （余额或额度不足）。之前面板和 doctor 都提示「检查 mossUrl 与网络」，把用户引到

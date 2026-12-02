@@ -6,7 +6,7 @@
  * a VAD dot, the two-sided transcript, task chips and two buttons.
  */
 import { PublicSession } from './public-session.js'
-import { createTranscriptState, createUserUtterance } from './transcript-state.js'
+import { createTranscriptView } from './transcript-view.js'
 import { Speaker } from './speaker.js'
 import { Microphone } from './mic.js'
 
@@ -45,12 +45,8 @@ let notices = 0
 // resolve the current attempt (that made reconnects fail for the wrong reason).
 let transportGen = 0
 
-const transcript = createTranscriptState()
-const utterance = createUserUtterance()
-const bubblesByKey = new Map()
-let userBubble = null
+const transcriptView = createTranscriptView({ document, logEl, emptyEl })
 const tasks = new Map()
-const MAX_BUBBLES = 200
 
 function setState(next, text) {
   dot.className = 'dot' + (next ? ' ' + next : '')
@@ -60,51 +56,6 @@ function setState(next, text) {
 function scaleDot(level) {
   dot.style.transform = `scale(${1 + Math.min(1, level) * 0.9})`
   dot.style.boxShadow = `0 0 0 ${Math.round(Math.min(1, level) * 8)}px rgba(47,109,246,.16)`
-}
-
-function renderTranscript(frame) {
-  // MOSS may split one sentence into several segments around pauses. Keep them
-  // in a single bubble until the assistant answers (see createUserUtterance).
-  const merged = utterance.accept(frame)
-  if (merged) {
-    if (!userBubble) {
-      userBubble = document.createElement('div')
-      userBubble.className = 'msg user'
-      logEl.appendChild(userBubble)
-    }
-    userBubble.textContent = merged.text || '…'
-    userBubble.classList.toggle('partial', merged.partial)
-    emptyEl.hidden = true
-    logEl.scrollTop = logEl.scrollHeight
-    return
-  }
-
-  const { key, role, text, partial } = frame
-  let el = bubblesByKey.get(key)
-  if (!el) {
-    el = document.createElement('div')
-    el.className = `msg ${role}`
-    logEl.appendChild(el)
-    bubblesByKey.set(key, el)
-    while (bubblesByKey.size > MAX_BUBBLES) {
-      const oldest = bubblesByKey.keys().next().value
-      bubblesByKey.get(oldest)?.remove()
-      bubblesByKey.delete(oldest)
-    }
-  }
-  el.textContent = text || '…'
-  el.classList.toggle('partial', Boolean(partial))
-  emptyEl.hidden = true
-  logEl.scrollTop = logEl.scrollHeight
-}
-
-function clearTranscript() {
-  transcript.reset()
-  utterance.reset()
-  bubblesByKey.clear()
-  userBubble = null
-  logEl.replaceChildren()
-  emptyEl.hidden = false
 }
 
 function renderTasks() {
@@ -195,7 +146,7 @@ async function start() {
   ending = false
   fatal = ''
   notices = 0
-  clearTranscript()
+  transcriptView.clear()
   stopBtn.hidden = true
   hint.textContent = ''
   setState('connecting', '正在接通…')
@@ -281,8 +232,7 @@ async function openMic() {
 function handle(message) {
   const d = message.data || {}
   // `done` wins over any partial, including a partial that arrives later.
-  const frame = transcript.accept(message.action, d)
-  if (frame) renderTranscript(frame)
+  transcriptView.handle(message.action, d)
   switch (message.action) {
     case 'session_attached':
       // The relay installs the session policy and the dsh_task/dsh_tasks tools

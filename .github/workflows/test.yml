@@ -1,0 +1,21 @@
+name: test
+
+on:
+  push:
+    branches: ['main']
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Everything under test/*.test.mjs: relay behaviour against a mock MOSS,
+      # the call-page transcript view against a fake DOM, the call store, the
+      # delegate/subagent contract and the error-message regressions.
+      - run: npm test
