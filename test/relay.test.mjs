@@ -303,3 +303,40 @@ test('a socket that never closed cleanly does not block a reconnect', async () =
     await moss.close()
   }
 })
+
+test('the anti-inline nudge is a session.update, never an invalid item', async () => {
+  // 2026-12-03: the nudge sent conversation.item.create with a `message` item.
+  // MOSS accepts only function_call_output there, so every nudge produced
+  // "MOSS 返回错误 invalid_public_request" in the call panel.
+  process.env.DSH_MOSS_INLINE_GRACE_MS = '50'
+  const moss = await startMockMoss()
+  const relay = await startRelay(moss, async () => '不该被调用')
+  const browser = await connectBrowser(relay.url)
+  try {
+    await attached(browser, moss)
+    moss.send({ action: 'input.transcript.done', data: { text: '我们能聊点什么', turn: 't1' } })
+    moss.send({
+      action: 'output.transcript.done',
+      data: {
+        text: '我看看咱们之前都弄了些什么。正在翻咱们之前的记录，一会儿把做过的项目和文件给你列出来。',
+        run_id: 'r1',
+      },
+    })
+
+    const nudge = await moss.waitFor(
+      () => moss.framesOf('session.update').length > 1 && moss.framesOf('session.update').at(-1),
+      { label: 'delegation nudge', timeoutMs: 4000 },
+    )
+    assert.match(nudge.session.instructions, /dsh_task/, '纠偏提醒必须进入 instructions')
+    assert.equal(
+      moss.frames.filter(frame => frame.action === 'conversation.item.create' && frame.item?.type === 'message').length,
+      0,
+      '不得再发 MOSS 不接受的 message item',
+    )
+  } finally {
+    delete process.env.DSH_MOSS_INLINE_GRACE_MS
+    await browser.close()
+    await relay.close()
+    await moss.close()
+  }
+})

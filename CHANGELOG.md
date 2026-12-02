@@ -2,6 +2,15 @@
 
 ## 0.1.5 — 2026-12-03
 
+- **修掉面板里那条 `invalid_public_request`。** 防抢答的纠偏器发的是
+  `conversation.item.create` + `type:"message"`，而 MOSS 只接受
+  `function_call_output`，所以每纠正一次就报一次错。现在改成 `session.update`
+  追加一条 instructions（省略字段保留原值，只动指令）。补了回归测试。
+- **打断诊断。** 中继现在把 `response.audio.started` / `response.audio.stop` /
+  `response.interrupted` / 播放期间的 `input.speech.started` 记进
+  `vendor/.relay-debug.jsonl`（`bargein-trace`），用来区分“MOSS 没听到你说话”
+  和“听到了但没停播”。
+
 - **语音任务交给这个 section 自己的 agent（主 bot 进环）。** 以前每单都直接拉子代理：
   强制继承父级最高思考强度，而且拿不到这个 section 的历史。现在先把绑定会话的
   agent 叫起来——它本来就知道历史，简单问题自己答，需要动手时才委派，并由它自己

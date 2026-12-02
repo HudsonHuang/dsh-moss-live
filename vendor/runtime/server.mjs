@@ -299,7 +299,7 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     */
    const INLINE_ANSWER_MIN_CHARS=40;
    const INLINE_GRACE_MS=(()=>{const v=Number(process.env.DSH_MOSS_INLINE_GRACE_MS);return Number.isFinite(v)&&v>=0?v:2500})();
-   let turnOpen=false,turnSawTool=false,inlineTimer=null,inlineNudges=0;
+   let turnOpen=false,turnSawTool=false,inlineTimer=null,inlineNudges=0,speaking=false;
    function noteToolCall(){turnSawTool=true;if(inlineTimer){clearTimeout(inlineTimer);inlineTimer=null;}}
    function maybeFlagInline(text){
     if(!turnOpen||turnSawTool)return;
@@ -317,13 +317,16 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
    function nudgeDelegation(){
     if(inlineNudges>=3||upstream.readyState!==WebSocket.OPEN)return;
     inlineNudges++;
-    // Silent system note (no response.create): it steers the next turn without
-    // speaking at the user. Best effort — the audit record above is the
-    // guaranteed half of the mechanism.
-    try{
-     upstream.send(JSON.stringify({action:'conversation.item.create',item:{type:'message',role:'system',content:[{type:'input_text',text:'（系统提醒：需要查询、执行、订票、定时提醒或访问外部信息的用户请求必须调用 dsh_task 交给后台执行，不要凭记忆直接回答；刚才有一轮回答没有转交，之后的此类请求请调用 dsh_task。）'}]}}));
-    }catch{}
-    dbg('delegation-nudge',{count:inlineNudges});
+    // Wrapper change: steer the next turn through session.update.
+    // `conversation.item.create` accepts only `function_call_output`; sending a
+    // `message` item came back as invalid_public_request and surfaced in the
+    // panel as "MOSS 返回错误 invalid_public_request" (2026-12-03). Omitted
+    // session fields keep their current values, so only instructions change.
+    const base=String(instructions||'').trim();
+    if(base){
+     try{upstream.send(JSON.stringify({action:'session.update',session:{instructions:base+'\n11. 需要查询、执行、订票、定时提醒或访问外部信息的请求，必须调用 dsh_task 交给后台，不要凭记忆直接回答。'}}));}catch{}
+    }
+    dbg('delegation-nudge',{count:inlineNudges,via:base?'session.update':'skipped'});
    }
    function armAck(id){
     const pending=pendingAcks.get(id);if(!pending)return;
@@ -451,6 +454,11 @@ export async function startLocalClient({listen='127.0.0.1:17860',url,apiKey,mode
     try{
      if(binary){if(browser.readyState===WebSocket.OPEN)browser.send(bytes,{binary:true});return;}
      const raw=JSON.parse(bytes.toString());
+     // Barge-in diagnostics: whether MOSS saw the user speak while it was
+     // talking, and whether it stopped playback in response.
+     if(raw.action==='response.audio.started')speaking=true;
+     if(raw.action==='response.audio.stop'||raw.action==='response.ended')speaking=false;
+     if(['response.audio.started','response.audio.stop','response.interrupted'].includes(raw.action)||(speaking&&raw.action==='input.speech.started'))dbg('bargein-trace',{action:raw.action});
      if(raw.action==='input.transcript.done'){recordHistory('user',raw.data?.text);turnOpen=true;turnSawTool=false;}
      if(raw.action==='output.transcript.done'){recordHistory('assistant',raw.data?.text);maybeFlagInline(raw.data?.text);}
      if(raw.action==='session.delegation.created')recordHistory('task',raw.data?.objective);

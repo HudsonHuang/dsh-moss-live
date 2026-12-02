@@ -33,6 +33,8 @@ async function startRelay(moss, run, extra = {}) {
     model: 'moss-live-1.0',
     delegation: 'client',
     run,
+    // The nudge appends to instructions, so the session needs a base policy.
+    instructions: '测试会话策略（基线）',
     token: TOKEN,
     maxConcurrency: 4,
     maxQueue: 8,
@@ -57,8 +59,13 @@ function historyEntries(dir) {
 }
 
 const auditEntries = dir => historyEntries(dir).filter(entry => entry.kind === 'audit')
-// The nudge travels relay -> mock, so it lands in the mock's inbound frames.
-const nudges = moss => moss.frames.filter(frame => frame.action === 'conversation.item.create' && frame.item?.role === 'system')
+// The nudge travels relay -> mock as a session.update that appends to the
+// instructions. It used to be a `conversation.item.create` with a message item,
+// which MOSS rejects with invalid_public_request (2026-12-03).
+const NUDGE_TEXT = '必须调用 dsh_task'
+const nudges = moss => moss.frames.filter(
+  frame => frame.action === 'session.update' && String(frame.session?.instructions || '').includes(NUDGE_TEXT),
+)
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 const LONG_INLINE_ANSWER = '北京今天是晴天，白天最高十二度左右，现在下午大概十一度，但是早上最低只有一度，所以确实挺冷的，早晚温差有十好几度，出门最好穿厚外套，早上出门记得加件羽绒服。'
@@ -82,7 +89,8 @@ test('a substantial inline answer with no tool call is recorded and corrected', 
     )
     // (2) corrected: the model gets a silent system reminder to delegate.
     assert.equal(nudges(moss).length, 1, '抢答应触发一次系统提醒（纠正）')
-    assert.match(nudges(moss)[0].item.content[0].text, /dsh_task/)
+    assert.match(nudges(moss)[0].session.instructions, /dsh_task/)
+    assert.match(nudges(moss)[0].session.instructions, /测试会话策略（基线）/, '纠偏必须保留原来的指令，只追加一条')
   } finally {
     await browser.close()
     await relay.close()
