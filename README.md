@@ -2,10 +2,12 @@
 
 **Full-duplex voice for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).**
 
-A phone button next to the composer opens a small call panel. You speak, MOSS-Live
-answers out loud, and anything that needs real work is delegated to the DSH agent —
-which figures out *how* to do it (immediately, in the background, or as a scheduled
-task) and runs it in a subagent.
+**In any conversation, click the phone button and use the harness without touching
+the keyboard.** A request is routed by what it needs: the front voice agent listens,
+speaks and yields to interruptions; the conversation's own bot — which has that
+section's history — answers simple things itself and decides how the rest should run;
+anything that needs real work goes to a subagent. You talk, it works, the answer comes
+back as speech.
 
 ## Which one do you need?
 
@@ -21,21 +23,20 @@ plugin does not transcribe files, and agent-ear does not run a live call.
 ![Call panel](docs/panel.png)
 
 ```
-you speak ──► MOSS-Live (full duplex, barge-in)
-                 │  dsh_task(objective)          ← text only
+you speak ──► front voice agent (MOSS-Live: listen / speak / barge-in)
+                 │  dsh_task(objective, urgent?)   ← text only
                  ▼
-           DSH main agent (decides, clarifies, schedules)
-                 │  spawn
+           this conversation's own bot (has the section history;
+           answers, clarifies, or delegates)
+                 │  subagent(s), with the effort the task needs
                  ▼
-              subagent (tools, files, shell, web)
-                 │  final text
-                 ▼
-           MOSS speaks the answer
+           the answer, spoken back
 ```
 
 The wrapper is thin on purpose. Capture, playback, barge-in and playback
-acknowledgements are MOSS's own browser demo; the harness only adds a local relay
-that holds the API key, one tool call, and the subagent runner.
+acknowledgements are MOSS's own browser demo; the harness only adds a local relay that
+holds the API key, the tools, the routing to the conversation's own agent, and the call
+records.
 
 ## How it works
 

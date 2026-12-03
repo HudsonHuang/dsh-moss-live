@@ -2,7 +2,7 @@
 
 **给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的全双工语音。**
 
-对话输入框旁有一个电话按钮，点开就是小巧的通话面板。你说话，MOSS-Live 开口回答；任何需要真正干活的事都转交给 DSH 代理——由它决定*怎么*做（立即做、后台做，或安排成定时任务），并在子代理里执行。
+**在 DSH 的任意对话里点一下电话按钮，就能完全不碰键盘地用它。** 需求按类型智能分流：前台 voice agent 负责听、说和打断；当前会话的主 bot 带着这一节的历史，简单问题自己答、其余由它决定怎么执行；真正要动手的活才交给子代理。你说话，它干活，结果用语音说回来。
 
 > 英文版见 [README.md](README.md)。
 
@@ -16,13 +16,13 @@
 ![通话面板](docs/panel.png)
 
 ```text
-你说话 ──► MOSS-Live（全双工、可打断）
-             │  dsh_task(objective)          ← 只传文本
+你说话 ──► 前台 voice agent（MOSS-Live：听 / 说 / 打断）
+             │  dsh_task(objective, urgent?)  ← 只传文本
              ▼
-       DSH 主代理（决策、澄清、调度）
-             │  spawn
+       当前会话自己的 bot（有这一节的历史；
+       自己答、澄清，或委派）
+             │  子代理（按难度选强度）
              ▼
-        子代理（工具、文件、shell、联网）
              │  最终文本
              ▼
        MOSS 把答案说出来
